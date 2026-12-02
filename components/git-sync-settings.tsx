@@ -85,6 +85,7 @@ const stateNames = {
   synced: "已同步",
   conflict: "有冲突",
   error: "同步失败",
+  locked: "需要恢复本机连接",
 }
 
 // 配置凭据只用于提交，恢复密钥在配对成功或主动查看时展示。
@@ -218,7 +219,7 @@ export function GitSyncSettings() {
               // 交给主进程校验 HTTPS 地址和仓库权限，避免浏览器拦截后没有反馈。
               if (!url.trim() || !token.trim()) throw new Error("请填写仓库 HTTPS 地址和访问令牌")
               const recoveryKey = key.trim()
-              const result = await bridge.configureGitSync({ url: url.trim(), token: token.trim(), recoveryKey, allowMerge })
+              const result = await bridge.configureGitSync({ url: url.trim(), token: token.trim(), recoveryKey, allowMerge, repair: status.state === "locked" })
               setStatus(result.status)
               setGeneratedKey(recoveryKey ? "" : result.recoveryKey)
               setCopied(false)
@@ -245,7 +246,9 @@ export function GitSyncSettings() {
             </div>
             <div className="flex flex-col gap-2">
               <Label htmlFor="sync-recovery-key">恢复密钥</Label>
-              <p className="text-sm text-muted-foreground">第一台设备留空，由 Hora 生成。其他设备使用第一台设备同步设置里的「查看恢复密钥」。</p>
+              <p className="text-sm text-muted-foreground">{status.state === "locked"
+                ? "请填写原仓库地址、访问令牌和原恢复密钥。也可以从已配对的 iPhone 查看密钥。"
+                : "第一台设备留空，由 Hora 生成。其他设备使用第一台设备同步设置里的「查看恢复密钥」。"}</p>
               <Input id="sync-recovery-key" type="password" autoComplete="off" value={key} onChange={(event) => setKey(event.target.value)} placeholder="新建同步可留空" />
             </div>
             {key.trim() && (
@@ -254,7 +257,7 @@ export function GitSyncSettings() {
                 <Label htmlFor="sync-merge-existing">合并两端已有数据</Label>
               </div>
             )}
-            <Button type="submit" className="self-start" disabled={busy}>{busy ? "正在验证并保存…" : "连接并保存"}</Button>
+            <Button type="submit" className="self-start" disabled={busy}>{busy ? "正在验证并保存…" : status.state === "locked" ? "备份旧配置并重新连接" : "连接并保存"}</Button>
           </form>
         )}
         {status?.state === "conflict" && status.conflicts.length > 0 && (

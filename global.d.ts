@@ -338,7 +338,7 @@ type GitSyncConflict = { id: string; fields: string[]; base: GitSyncRecord | nul
 type GitSyncChoice = { conflict: GitSyncConflict; side: "local" | "remote" }
 
 type GitSyncStatus = {
-  state: "idle" | "ready" | "syncing" | "synced" | "conflict" | "error"
+  state: "idle" | "ready" | "syncing" | "synced" | "conflict" | "error" | "locked"
   repository: string | null
   branch: string | null
   conflicts: GitSyncConflict[]
@@ -349,7 +349,7 @@ type GitSyncStatus = {
 type HoraDBBridge = {
   notifyGitSyncOnline: () => Promise<void>
   gitSyncStatus: () => Promise<GitSyncStatus>
-  configureGitSync: (input: { url: string; token: string; recoveryKey: string; allowMerge: boolean }) => Promise<{ status: GitSyncStatus; recoveryKey: string }>
+  configureGitSync: (input: { url: string; token: string; recoveryKey: string; allowMerge: boolean; repair?: boolean }) => Promise<{ status: GitSyncStatus; recoveryKey: string }>
   updateGitSyncToken: (token: string) => Promise<GitSyncStatus>
   revealGitSyncRecoveryKey: () => Promise<string>
   runGitSync: (choices?: GitSyncChoice[]) => Promise<GitSyncStatus>

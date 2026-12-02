@@ -30,11 +30,8 @@ const envelopeBytes = 28
 // 大记录的加密清单引用按顺序验证的密文分段。小记录沿用原格式。
 function recordObjects(repository, branch, key, spaceID) {
   async function read(hash, type) {
-    const file = await repository.read(`${hash}.bin`, branch)
-    if (!file || file.data.length > maxObjectBytes || digest(file.data) !== hash) {
-      throw new Error("远端同步对象缺失或损坏")
-    }
-    return open(file.data, key, spaceID, type)
+    const data = await readVerifiedObject(repository, hash, branch)
+    return open(data, key, spaceID, type)
   }
 
   async function write(bytes, type) {
@@ -93,6 +90,21 @@ function isDigest(hash) {
   return typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)
 }
 
+// 备用读取仍必须匹配索引记录的密文摘要。
+async function readVerifiedObject(repository, hash, branch) {
+  const name = `${hash}.bin`
+  let file = await repository.read(name, branch)
+  if (!file) {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    file = await repository.read(name, branch)
+  }
+  if (!file) throw new Error(`远端同步对象缺失：${name}`)
+  if (file.data.length <= maxObjectBytes && digest(file.data) === hash) return file.data
+  const original = await repository.readOriginalObject?.(file.revision)
+  if (original && original.length <= maxObjectBytes && digest(original) === hash) return original
+  throw new Error(`远端同步对象校验失败：${name}`)
+}
+
 // 从当前索引沿已发布的历史检查提交结果。孤立对象的存在不能证明索引已发布。
 async function verifyPublication({ repository, branch, recoveryKey, spaceID, intent }) {
   if (await repository.privateBranch() !== branch) throw new Error("仓库默认分支已变化，请核对仓库配置")
@@ -112,8 +124,7 @@ async function verifyPublication({ repository, branch, recoveryKey, spaceID, int
     }
     if (parent === intent.parent) return false
     if (parent === intent.head) return true
-    snapshot = await repository.read(`${parent}.bin`, branch)
-    if (!snapshot || digest(snapshot.data) !== parent) throw new Error("远端同步索引历史缺失或损坏")
+    snapshot = { data: await readVerifiedObject(repository, parent, branch) }
   }
   return false
 }

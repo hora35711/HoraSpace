@@ -54,22 +54,48 @@ class SyncRepository {
 
   async read(name, branch) {
     const response = await this.call(this.contentPath(name) + "?ref=" + encodeURIComponent(branch))
-    if (response.status === 404) return null
+    if (response.status === 404) return this.readFromListing(name, branch)
     if (response.status === 409) throw new Error("请先用 README 初始化私有仓库")
     if (!response.ok) throw new Error(`拉取失败（${response.status}）`)
     const payload = await response.json()
     // Gitee 可用 200 + 空列表表示目标路径还不存在。
-    if (this.isGitee && Array.isArray(payload) && payload.length === 0) return null
+    if (this.isGitee && Array.isArray(payload) && payload.length === 0) return this.readFromListing(name, branch)
     const item = this.isGitee && Array.isArray(payload) && payload.length === 1 &&
       payload[0]?.type === "file" && payload[0]?.name === name ? payload[0] : payload
-    if (item?.encoding !== "base64" || typeof item.content !== "string" || typeof item.sha !== "string" || !item.sha) {
-      throw new Error("仓库同步内容格式无效或超过单文件大小")
-    }
+    if (typeof item?.sha !== "string" || !item.sha) throw new Error("仓库同步内容格式无效")
+    return { data: this.decodeContent(item), revision: item.sha }
+  }
+
+  // 文件接口漏报时，用相同分支的目录项定位原始 Git Blob。
+  async readFromListing(name, branch) {
+    if (!this.isGitee || name === "index.bin") return null
+    const response = await this.call("/contents/.hora-sync?ref=" + encodeURIComponent(branch))
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error(`读取同步目录失败（${response.status}）`)
+    const listing = await response.json()
+    if (!Array.isArray(listing)) throw new Error("仓库同步目录格式无效")
+    const file = listing.find((entry) => entry?.name === name && entry?.type === "file")
+    if (!file) return null
+    const data = await this.readOriginalObject(file.sha)
+    return data ? { data, revision: file.sha } : null
+  }
+
+  // 只访问当前可信仓库的 Blob API，不跟随响应提供的 URL。
+  async readOriginalObject(revision) {
+    if (!this.isGitee || typeof revision !== "string" || !/^[a-f0-9]{40}$/i.test(revision)) return null
+    const response = await this.call("/git/blobs/" + revision)
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error(`读取原始同步文件失败（${response.status}）`)
+    return this.decodeContent(await response.json())
+  }
+
+  decodeContent(item) {
+    if (item?.encoding !== "base64" || typeof item.content !== "string") throw new Error("仓库同步内容格式无效")
     const clearEncoding = item.content.replace(/\s/g, "")
     if (clearEncoding.length > 1_000_000) throw new Error("同步文件超过大小限制")
     const data = Buffer.from(clearEncoding, "base64")
     if (data.toString("base64") !== clearEncoding) throw new Error("仓库同步内容编码无效")
-    return { data, revision: item.sha }
+    return data
   }
 
   /** 用读取时的 blob SHA 更新索引，远端变化时由调用方重新读取并合并。 */

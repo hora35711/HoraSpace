@@ -36,8 +36,24 @@ function createSyncRuntime({ db, storage, onStatus, onApplied, foreground, repos
     const file = workingFile(directory)
     if (!fs.existsSync(file)) return null
     secureStorage()
-    try { return JSON.parse(storage.decryptString(fs.readFileSync(file))) }
-    catch { throw new Error("无法读取本机已保存的同步配置，请检查系统钥匙串和空间目录权限") }
+    // 区分磁盘访问和解密故障。只有后者允许凭原恢复密钥重新绑定。
+    const encrypted = fs.readFileSync(file)
+    try { return JSON.parse(storage.decryptString(encrypted)) }
+    catch {
+      const error = new Error("本机钥匙串无法解开旧同步配置。可用原来保存配置的 Hora 版本重试，或使用原恢复密钥重新连接。")
+      error.code = "HORA_SYNC_CREDENTIALS_UNREADABLE"
+      throw error
+    }
+  }
+
+  function bindingForSetup(directory, repair) {
+    try {
+      if (load(directory)) throw new Error("当前空间已有同步配置，请先断开")
+      return null
+    } catch (error) {
+      if (!repair || error.code !== "HORA_SYNC_CREDENTIALS_UNREADABLE") throw error
+      return fs.readFileSync(workingFile(directory))
+    }
   }
 
   function save(directory, state) {
@@ -65,30 +81,39 @@ function createSyncRuntime({ db, storage, onStatus, onApplied, foreground, repos
     return status
   }
 
-  async function configure({ url, token, recoveryKey, allowMerge }) {
+  async function configure({ url, token, recoveryKey, allowMerge, repair }) {
     if (running || updatingToken) throw new Error("同步进行中，请稍后再试")
     const directory = root()
-    if (load(directory)) throw new Error("当前空间已有同步配置，请先断开")
+    const previous = bindingForSetup(directory, repair === true)
     const cleanURL = typeof url === "string" ? url.trim() : ""
     const cleanToken = typeof token === "string" ? token.trim() : ""
     const repository = repositoryFactory(cleanURL, cleanToken)
-    const key = typeof recoveryKey === "string" && recoveryKey.trim() ? recoveryKey.trim() : newRecoveryKey()
+    const suppliedKey = typeof recoveryKey === "string" ? recoveryKey.trim() : ""
+    if (previous && !suppliedKey) throw new Error("请填写这个仓库原来的恢复密钥")
+    const key = suppliedKey || newRecoveryKey()
     // 密钥格式与仓库权限在存储之前校验。始终由恢复码派生同一空间同步标识。
     const spaceID = createHash("sha256").update("hora-sync-space-v1\0").update(key).digest("hex")
     seal(Buffer.alloc(0), key, spaceID, "index")
     const startGeneration = generation
     const branch = await repository.privateBranch()
-    if (root() !== directory || startGeneration !== generation || load(directory)) throw new Error("配置期间空间已切换")
+    if (root() !== directory || startGeneration !== generation) throw new Error("配置期间空间已切换")
     // 绑定已有仓库先验证密钥，首次合并已有本地内容需要明确授权。
     const head = await repository.read("index.bin", branch)
+    if (previous && !head) throw new Error("无法找到原仓库的同步索引，旧配置已保留")
     if (head) {
       try { open(head.data, key, spaceID, "index") }
       catch { throw new Error("恢复密钥与仓库数据不匹配，请检查后重试") }
     }
-    if (root() !== directory || startGeneration !== generation || load(directory)) throw new Error("配置期间空间已切换")
+    if (root() !== directory || startGeneration !== generation) throw new Error("配置期间空间已切换")
+    const current = bindingForSetup(directory, repair === true)
+    if (Boolean(current) !== Boolean(previous) || (current && !current.equals(previous))) {
+      throw new Error("验证期间本机同步配置已变化，请重试")
+    }
     if (head && db.getWorkspaceSyncRecords([]).length && allowMerge !== true) {
       throw new Error("本地和仓库已有内容。请使用空白空间，或确认合并两端数据。")
     }
+    // 验证成功后保留旧密文。写入失败时原配置仍在原位。
+    if (previous) fs.writeFileSync(workingFile(directory) + ".backup-" + randomUUID(), previous, { flag: "wx", mode: 0o600 })
     save(directory, { url: cleanURL, token: cleanToken, key, spaceID, branch, base: [], lastSynced: null, pending: null })
     publish("ready", { url: cleanURL, branch })
     return { status, recoveryKey: key }
@@ -198,7 +223,7 @@ function createSyncRuntime({ db, storage, onStatus, onApplied, foreground, repos
         if (applied.conflicts.length) return publish("conflict", settings, "同步期间内容又有修改，请查看最新冲突。", applied.conflicts)
         return publish("synced", applied.settings)
       } catch (error) {
-        return stillCurrent() ? publish("error", settings, error instanceof Error ? error.message : "同步失败") : status
+        return stillCurrent() ? publish(error.code === "HORA_SYNC_CREDENTIALS_UNREADABLE" ? "locked" : "error", settings, error instanceof Error ? error.message : "同步失败") : status
       }
     }
     running = task()
@@ -263,7 +288,11 @@ function createSyncRuntime({ db, storage, onStatus, onApplied, foreground, repos
   }
 
   function readStatus() {
-    const settings = load(root())
+    let settings
+    try { settings = load(root()) } catch (error) {
+      if (error.code !== "HORA_SYNC_CREDENTIALS_UNREADABLE") throw error
+      return { ...status, state: "locked", repository: null, branch: null, message: error.message, conflicts: [] }
+    }
     if (settings && !status.repository) return { ...status, state: "ready", repository: settings.url, branch: settings.branch, lastSynced: settings.lastSynced }
     return status
   }
