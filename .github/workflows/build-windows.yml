@@ -38,12 +38,16 @@ jobs:
         env:
           HORA_ELECTRON_ARCH: ${{ matrix.arch }}
 
+      - name: Configure code signing (only when cert secrets exist)
+        # 未配置证书 secret 时跳过，避免空字符串被 electron-builder 当作证书路径导致构建失败。
+        if: secrets.CSC_LINK != ''
+        shell: bash
+        run: |
+          echo "CSC_LINK=${{ secrets.CSC_LINK }}" >> "$GITHUB_ENV"
+          echo "CSC_KEY_PASSWORD=${{ secrets.CSC_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+
       - name: Build Windows installer
         run: npm run dist:win:${{ matrix.arch }}
-        env:
-          # 配置代码签名证书（pfx base64 + 密码）后自动签名安装器与可执行文件，消除 SmartScreen 拦截。
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
