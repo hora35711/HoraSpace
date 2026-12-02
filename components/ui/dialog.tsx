@@ -6,6 +6,7 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
+import { useAppLanguage } from "@/lib/app-language"
 
 function Dialog({
   ...props
@@ -55,6 +56,9 @@ function DialogContent({
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
 }) {
+  // 通用关闭控件与界面语言一致，图标按钮同时具有可访问名称。
+  const { language } = useAppLanguage()
+  const closeLabel = language === "zh-CN" ? "关闭" : language === "ja-JP" ? "閉じる" : "Close"
   return (
     <DialogPortal>
       <DialogOverlay />
@@ -76,7 +80,7 @@ function DialogContent({
             >
               <XIcon
               />
-              <span className="sr-only">Close</span>
+              <span className="sr-only">{closeLabel}</span>
             </Button>
           </DialogPrimitive.Close>
         )}

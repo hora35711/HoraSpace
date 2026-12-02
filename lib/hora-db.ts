@@ -27,6 +27,7 @@ export type RequirementRecord = {
   priority: Priority
   color: string | null
   sortOrder: number
+  startedAt: string | null
   dueAt: string | null
   completedAt: string | null
   updatedAt: string
@@ -126,6 +127,7 @@ export type NoteNodeRow = {
   title: string
   sortOrder: number
   filePath: string | null
+  updatedAt?: string | null
 }
 
 export type TaskFilters = {
@@ -355,7 +357,7 @@ function requireHoraDB() {
 }
 
 // 数据写入后统一广播一次，方便项目页、任务页和列表页互相刷新。
-function notifyHoraDbUpdated(scope: string) {
+export function notifyHoraDbUpdated(scope: string) {
   if (typeof window === "undefined") return
   const revision = `${Date.now()}-${scope}`
   window.localStorage.setItem("hora_db_revision", revision)
@@ -410,6 +412,7 @@ export async function createRequirement(input: {
   status?: RequirementStatus
   priority?: Priority
   color?: string | null
+  startedAt?: string | null
   dueAt?: string | null
 }) {
   const result = await requireHoraDB().createRequirement(input)
@@ -480,6 +483,13 @@ export async function deleteTask(taskId: string) {
   const result = await requireHoraDB().deleteTask(taskId)
   notifyHoraDbUpdated("task")
   return result
+}
+
+// 撤销任务软删除，恢复成功后刷新相关任务视图。
+export async function restoreTask(taskId: string) {
+  const restored = await requireHoraDB().restoreTask(taskId)
+  if (restored) notifyHoraDbUpdated("task")
+  return restored
 }
 
 export async function reorderTasks(input: { projectId: string; items: { id: string; sortOrder: number }[] }) {
@@ -660,9 +670,14 @@ export async function deleteMailFolder(input: { folderId: string }): Promise<{ o
   return result
 }
 
-export async function listMailMessages(input: { folderId: string; limit?: number; offset?: number }): Promise<MailMessageRecord[]> {
+export async function listMailMessages(input: { folderId: string; limit?: number; offset?: number; search?: string }): Promise<MailMessageRecord[]> {
   if (typeof window !== "undefined" && window.horaDB?.listMailMessages) return window.horaDB.listMailMessages(input)
   return []
+}
+
+// 从服务器补齐当前文件夹的历史邮件，返回新增缓存数量。
+export async function loadMailHistory(input: { folderId: string; search?: string }) {
+  return requireHoraDB().loadMailHistory(input)
 }
 
 export async function listMailReminderMessages(): Promise<MailMessageRecord[]> {
@@ -806,9 +821,14 @@ export async function sendMail(input: {
   textBody?: string
   htmlBody?: string
   attachments?: unknown[]
-}): Promise<{ ok: boolean; messageId: string | null }> {
+}): Promise<{ ok: boolean; messageId: string | null; warning?: string | null }> {
   const result = await requireHoraDB().sendMail(input)
-  notifyHoraDbUpdated("mail")
+  // 浏览器本地广播失败不能改变已接受的 SMTP 结果。
+  try {
+    notifyHoraDbUpdated("mail")
+  } catch (error) {
+    console.warn("邮件已发送，列表通知失败", error)
+  }
   return result
 }
 
@@ -875,6 +895,13 @@ export async function reloadSpaceRuntime() {
 export async function listNoteNodes(): Promise<NoteNodeRow[]> {
   if (typeof window !== "undefined" && window.horaDB?.listNoteNodes) return window.horaDB.listNoteNodes()
   return []
+}
+
+export async function getDashboardSnapshot(projectIds: string[]) {
+  if (typeof window !== "undefined" && window.horaDB?.getDashboardSnapshot) {
+    return window.horaDB.getDashboardSnapshot(projectIds)
+  }
+  return { tasks: [], requirements: [], linkedNotesByProject: {} }
 }
 
 export async function createNoteNode(input: {

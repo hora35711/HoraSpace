@@ -18,13 +18,13 @@
 - `electron/main.cjs`：主进程与 IPC 注册。
 - `electron/preload.cjs`：渲染进程桥接 API。
 - `electron/db.cjs`：SQLite 初始化、迁移、文件落盘与 CRUD。
-- `electron/resources/sql/init_local_full.sql`：表结构和默认数据。
+- `electron/resources/sql/init_local_full.sql`：表结构与基础账号记录。
 
 ## 初始化与迁移行为
 
 1. 如果 `hora.db` 不存在：
 - 执行 `init_local_full.sql`
-- 根据 `note_nodes` 的文件节点自动创建对应 `.md` 文件
+- 新建空间保持为空，可直接连接已有 Git 加密仓库
 
 2. 如果当前还没有空间：
 - 首次启动会先生成默认空间注册信息

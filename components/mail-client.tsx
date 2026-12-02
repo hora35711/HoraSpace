@@ -1,9 +1,12 @@
 "use client"
 
+import { formatDateTime } from "@/lib/format-date"
+
 // 邮件客户端页面：使用 shadcn 组件拼出账号管理、邮件列表、阅读和写信体验。
 
 import * as React from "react"
 import { useSearchParams } from "next/navigation"
+import DOMPurify from "dompurify"
 import { Archive, Bell, Clock, CornerUpLeft, Forward, Inbox, Mail, MailPlus, MoveRight, OctagonAlert, Paperclip, PenLine, RefreshCw, Send, Star, Trash2 } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
@@ -57,6 +60,7 @@ import {
   listMailFolders,
   listMailReminderMessages,
   listMailMessages,
+  loadMailHistory,
   listMailRules,
   saveMailAccount,
   saveMailDraft,
@@ -132,7 +136,7 @@ function formatMailDate(value: string | null) {
   if (!value) return ""
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
-  return date.toLocaleString("zh-CN", { hour12: false })
+  return formatDateTime(date.toISOString())
 }
 
 // 把提醒快捷项换算成具体时间，全部本地存储，由 Electron 定时器触发系统通知。
@@ -165,7 +169,19 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
   const [accounts, setAccounts] = React.useState<MailAccountRecord[]>([])
   const [folders, setFolders] = React.useState<MailFolderRecord[]>([])
   const [messages, setMessages] = React.useState<MailMessageRecord[]>([])
+  // 分页与搜索绑定到当前文件夹，丢弃过时请求。
+  const [mailSearch, setMailSearch] = React.useState("")
+  const [mailPage, setMailPage] = React.useState(0)
+  const [loadingHistory, setLoadingHistory] = React.useState(false)
+  const [hasMoreMail, setHasMoreMail] = React.useState(false)
+  const mailRequest = React.useRef(0)
+  const [sendError, setSendError] = React.useState("")
+  const sendingRef = React.useRef(false)
+  // 窄窗口在邮件列表和正文间切换，宽窗口保留双栏。
+  const [showNarrowMessage, setShowNarrowMessage] = React.useState(Boolean(targetMessageId))
   const [selectedMessage, setSelectedMessage] = React.useState<MailMessageDetail | null>(null)
+  // 记录最近一次本组件发起的已读/星标更新，避免其广播事件触发整表重拉。
+  const localFlagUpdateRef = React.useRef<{ id: string; at: number } | null>(null)
   const [accountDialogOpen, setAccountDialogOpen] = React.useState(false)
   const [composeOpen, setComposeOpen] = React.useState(false)
   const [ruleDialogOpen, setRuleDialogOpen] = React.useState(false)
@@ -228,11 +244,24 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
       setSelectedMessage(null)
       return
     }
-    const rows = await listMailMessages({ folderId: nextFolderId, limit: 100 })
-    setMessages(rows)
-    const selected = rows.find((row) => row.id === preferredMessageId) || rows[0]
-    setSelectedMessage(selected ? await getMailMessage(selected.id) : null)
-  }, [view])
+    const request = ++mailRequest.current
+    const rows = await listMailMessages({ folderId: nextFolderId, limit: 51, offset: mailPage * 50, search: mailSearch })
+    const page = rows.slice(0, 50)
+    const detailId = preferredMessageId || page[0]?.id
+    const detail = detailId ? await getMailMessage(detailId) : null
+    if (request !== mailRequest.current) return
+    setHasMoreMail(rows.length > 50)
+    setMessages(page)
+    setSelectedMessage(detail)
+  }, [view, mailPage, mailSearch])
+
+  React.useEffect(() => {
+    // 路由切换后从新文件夹第一页开始。
+    setMailPage(0)
+    setMailSearch("")
+    setShowNarrowMessage(Boolean(targetMessageId))
+    return () => { mailRequest.current += 1 }
+  }, [accountId, folderId, view, targetMessageId])
 
   React.useEffect(() => {
     let disposed = false
@@ -264,17 +293,38 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
 
   React.useEffect(() => {
     // 左侧目录执行“全部已读”等邮件操作后，右侧当前列表跟着刷新。
+    // 防抖 250ms 合并连续事件；自己刚发起的已读/星标更新已做乐观处理，跳过整表重拉。
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null
     const handleUpdated = (event: Event) => {
       const detail = (event as CustomEvent<{ scope?: string }>).detail
-      if (detail?.scope === "mail") void loadMessages(currentFolder?.id, selectedMessage?.id)
+      if (detail?.scope !== "mail") return
+
+      if (
+        localFlagUpdateRef.current
+        && selectedMessage?.id === localFlagUpdateRef.current.id
+        && Date.now() - localFlagUpdateRef.current.at < 1500
+      ) {
+        return
+      }
+
+      if (refreshTimer) clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        void loadMessages(currentFolder?.id, selectedMessage?.id)
+      }, 250)
     }
     window.addEventListener("hora:db-updated", handleUpdated)
-    return () => window.removeEventListener("hora:db-updated", handleUpdated)
+    return () => {
+      window.removeEventListener("hora:db-updated", handleUpdated)
+      if (refreshTimer) clearTimeout(refreshTimer)
+    }
   }, [currentFolder?.id, loadMessages, selectedMessage?.id])
 
   const handleSelectMessage = async (message: MailMessageRecord) => {
+    setShowNarrowMessage(true)
     // 点击未读邮件时先立即更新 UI，再异步推送远端，避免圆点停留造成“没反应”的感觉。
     if (!message.isRead) {
+      localFlagUpdateRef.current = { id: message.id, at: Date.now() }
       setMessages((items) => items.map((item) => (item.id === message.id ? { ...item, isRead: true } : item)))
       setSelectedMessage((current) => (current?.id === message.id ? { ...current, isRead: true } : current))
       void updateMailMessageState({ messageId: message.id, isRead: true })
@@ -329,10 +379,13 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
   }
 
   const handleSend = async () => {
-    if (!composeDraft.accountId) return
+    if (!composeDraft.accountId || !parseRecipients(composeDraft.to).length || sendingRef.current) return
+    // 在 React 提交按钮状态前就阻止重复发送。
+    sendingRef.current = true
+    setSendError("")
     setSending(true)
     try {
-      await sendMail({
+      const result = await sendMail({
         accountId: composeDraft.accountId,
         to: parseRecipients(composeDraft.to),
         cc: parseRecipients(composeDraft.cc),
@@ -342,8 +395,15 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
       })
       setComposeOpen(false)
       setComposeDraft({ accountId: composeDraft.accountId, to: "", cc: "", bcc: "", subject: "", textBody: "" })
-      await loadMessages(currentFolder?.id)
+      setSyncResult({ ok: true, message: result.warning || "邮件已发送。" })
+      // 增量刷新失败不能改变 SMTP 已接受的发送状态。
+      void loadMessages(currentFolder?.id).catch(() => {
+        setSyncResult({ ok: true, message: "邮件已发送，列表刷新失败，请稍后同步。" })
+      })
+    } catch {
+      setSendError("未能确认邮件发送。请先检查已发送文件夹，再决定是否重试。")
     } finally {
+      sendingRef.current = false
       setSending(false)
     }
   }
@@ -400,9 +460,31 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
     setComposeOpen(true)
   }
 
+  // 远端收取需要用户主动触发；本地翻页和搜索保持可离线使用。
+  const handleLoadHistory = async () => {
+    if (!currentFolder || loadingHistory) return
+    setLoadingHistory(true)
+    try {
+      const count = await loadMailHistory({ folderId: currentFolder.id, search: mailSearch })
+      await loadMessages(currentFolder.id, selectedMessage?.id)
+      setSyncResult({ ok: true, message: count ? `已收取 ${count} 封历史邮件。` : "服务器没有更多需要收取的邮件。" })
+    } catch {
+      setSyncResult({ ok: false, message: "无法收取历史邮件，请检查邮箱连接后重试。" })
+    } finally {
+      setLoadingHistory(false)
+    }
+  }
+
   const handleMoveMessage = async (message: MailMessageRecord, targetFolderId: string) => {
-    await moveMailMessage({ messageId: message.id, targetFolderId })
-    await loadMessages(currentFolder?.id)
+    try {
+      const result = await moveMailMessage({ messageId: message.id, targetFolderId })
+      setSyncResult(result?.syncStatus === "error"
+        ? { ok: false, message: "邮件暂未移动，已记录待同步操作。" }
+        : { ok: true, message: "邮件已移动。" })
+      await loadMessages(currentFolder?.id)
+    } catch {
+      setSyncResult({ ok: false, message: "移动邮件失败，请检查同步状态后重试。" })
+    }
   }
 
   const handleMoveToRole = async (message: MailMessageRecord, role: MailFolderRecord["role"]) => {
@@ -501,7 +583,7 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
             <RefreshCw className={cn("size-4", syncingInbox && "animate-spin")} />
             同步
           </Button>
-          <Button size="sm" onClick={() => setComposeOpen(true)} disabled={accounts.length === 0}>
+          <Button size="sm" onClick={() => { setSendError(""); setComposeOpen(true) }} disabled={accounts.length === 0}>
             <MailPlus className="size-4" />
             写信
           </Button>
@@ -519,8 +601,25 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
         </div>
       </div>
 
+      {/* 邮件搜索和翻页覆盖整个文件夹的本地缓存。 */}
+      {currentFolder && view === "mailbox" ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Input className="w-full sm:w-64" aria-label="搜索当前文件夹缓存" placeholder="搜索当前文件夹缓存" value={mailSearch}
+            onChange={(event) => { setMailSearch(event.target.value); setMailPage(0) }} />
+          <Button variant="outline" size="sm" disabled={mailPage === 0 || loading} onClick={() => setMailPage((page) => page - 1)}>上一页</Button>
+          <span aria-live="polite" className="text-sm text-muted-foreground">第 {mailPage + 1} 页</span>
+          <Button variant="outline" size="sm" disabled={!hasMoreMail || loading} onClick={() => setMailPage((page) => page + 1)}>下一页</Button>
+          {currentFolder.isRemote ? (
+            <Button variant="outline" size="sm" disabled={loadingHistory} onClick={() => void handleLoadHistory()}>
+              {loadingHistory ? "收取中…" : mailSearch.trim() ? "搜索服务器并收取" : "收取更早邮件"}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       {syncResult ? (
         <div
+          role={syncResult.ok ? "status" : "alert"}
           className={cn(
             "rounded-md border px-3 py-2 text-sm",
             syncResult.ok ? "bg-muted/30 text-muted-foreground" : "border-destructive/30 bg-destructive/5 text-destructive",
@@ -548,6 +647,7 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
         </Empty>
       ) : (
         <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden rounded-lg border md:grid-cols-[360px_minmax(0,1fr)] xl:grid-cols-[390px_minmax(0,1fr)]">
+          <div className={cn("min-h-0 overflow-auto", showNarrowMessage && "hidden md:block")}>
           <MessageList
             folders={folders}
             loading={loading}
@@ -565,7 +665,14 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
             onReply={openComposeFromMessage}
             onSelect={handleSelectMessage}
           />
-          <MessageDetail message={selectedMessage} onToggleStar={(message) => void updateMailMessageState({ messageId: message.id, isStarred: !message.isStarred })} />
+          </div>
+          <div className={cn("min-h-0 flex-col overflow-hidden md:flex", showNarrowMessage ? "flex" : "hidden")}>
+            <Button className="self-start md:hidden" variant="ghost" onClick={() => setShowNarrowMessage(false)}>返回邮件列表</Button>
+          <MessageDetail message={selectedMessage} onToggleStar={(message) => {
+            localFlagUpdateRef.current = { id: message.id, at: Date.now() }
+            void updateMailMessageState({ messageId: message.id, isStarred: !message.isStarred })
+          }} />
+          </div>
         </div>
       )}
 
@@ -578,6 +685,7 @@ export function MailClient({ accountId, folderId, view = "mailbox" }: MailClient
         onOpenChange={setComposeOpen}
         onSaveDraft={handleSaveDraft}
         onSend={handleSend}
+        sendError={sendError}
       />
       <ArchiveRuleDialog
         open={ruleDialogOpen}
@@ -615,12 +723,17 @@ export function MailSettingsPanel() {
   const [settingsFolders, setSettingsFolders] = React.useState<MailFolderRecord[]>([])
   const [rules, setRules] = React.useState<MailRuleRecord[]>([])
   const [notificationSettings, setNotificationSettings] = React.useState<MailNotificationSettings | null>(null)
+  // 账号移除需要确认，等待完成期间锁定弹窗。
+  const [accountToDelete, setAccountToDelete] = React.useState<MailAccountRecord | null>(null)
+  const [deletingAccount, setDeletingAccount] = React.useState(false)
   const [editingRule, setEditingRule] = React.useState<MailRuleRecord | null>(null)
   const [accountDialogOpen, setAccountDialogOpen] = React.useState(false)
   const [accountDraft, setAccountDraft] = React.useState<MailAccountInput>(DEFAULT_ACCOUNT_DRAFT)
   const [savingAccount, setSavingAccount] = React.useState(false)
   const [testingAccount, setTestingAccount] = React.useState(false)
   const [syncingId, setSyncingId] = React.useState<string | null>(null)
+  // 设置失败应在面板中可见，不能只留下未处理的 Promise。
+  const [settingsError, setSettingsError] = React.useState<string | null>(null)
   const [settingsResult, setSettingsResult] = React.useState<string | null>(null)
   const [accountTestResult, setAccountTestResult] = React.useState<string | null>(null)
 
@@ -641,9 +754,7 @@ export function MailSettingsPanel() {
   }, [])
 
   React.useEffect(() => {
-    void loadAccounts()
-    void loadNotificationSettings()
-    void loadRules()
+    void Promise.all([loadAccounts(), loadNotificationSettings(), loadRules()]).catch(() => setSettingsError("邮件设置加载失败。"))
   }, [loadAccounts, loadNotificationSettings, loadRules])
 
   const handleAccountDialogChange = (open: boolean) => {
@@ -661,6 +772,8 @@ export function MailSettingsPanel() {
       setAccountDialogOpen(false)
       setAccountDraft(DEFAULT_ACCOUNT_DRAFT)
       await loadAccounts()
+    } catch {
+      setAccountTestResult("保存账号失败，请检查邮箱配置后重试。")
     } finally {
       setSavingAccount(false)
     }
@@ -682,16 +795,30 @@ export function MailSettingsPanel() {
   const handleSyncAccount = async (accountId: string) => {
     setSyncingId(accountId)
     try {
-      await syncMailAccount(accountId)
+      setSettingsError(null)
+      const result = await syncMailAccount(accountId)
+      setSettingsResult(result.ok ? "邮件已同步。" : null)
+      if (!result.ok) setSettingsError(result.error || "邮件同步未完成。")
       await loadAccounts()
+    } catch {
+      setSettingsError("无法同步邮箱，请检查连接。")
     } finally {
       setSyncingId(null)
     }
   }
 
   const handleDeleteAccount = async (accountId: string) => {
-    await deleteMailAccount(accountId)
-    await loadAccounts()
+    setDeletingAccount(true)
+    try {
+      setSettingsError(null)
+      await deleteMailAccount(accountId)
+      setAccountToDelete(null)
+      await loadAccounts()
+    } catch {
+      setSettingsError("删除账号失败。")
+    } finally {
+      setDeletingAccount(false)
+    }
   }
 
   const handleUpdateSyncSettings = async (
@@ -699,41 +826,61 @@ export function MailSettingsPanel() {
     patch: Partial<Pick<MailAccountInput, "syncEnabled" | "syncMode" | "syncIntervalMinutes">>,
   ) => {
     // 同步设置复用账号保存接口，只更新策略字段并保留现有服务器配置。
-    await saveMailAccount({
-      id: account.id,
-      scope: account.scope,
-      emailAddress: account.emailAddress,
-      displayName: account.displayName,
-      authType: account.authType,
-      imapHost: account.imapHost,
-      imapPort: account.imapPort,
-      imapSecure: account.imapSecure,
-      smtpHost: account.smtpHost,
-      smtpPort: account.smtpPort,
-      smtpSecure: account.smtpSecure,
-      username: account.username,
-      syncEnabled: patch.syncEnabled ?? account.syncEnabled,
-      syncMode: patch.syncMode ?? account.syncMode,
-      syncIntervalMinutes: patch.syncIntervalMinutes ?? account.syncIntervalMinutes,
-    })
-    await loadAccounts()
+    try {
+      setSettingsError(null)
+      await saveMailAccount({
+        id: account.id,
+        scope: account.scope,
+        emailAddress: account.emailAddress,
+        displayName: account.displayName,
+        authType: account.authType,
+        imapHost: account.imapHost,
+        imapPort: account.imapPort,
+        imapSecure: account.imapSecure,
+        smtpHost: account.smtpHost,
+        smtpPort: account.smtpPort,
+        smtpSecure: account.smtpSecure,
+        username: account.username,
+        syncEnabled: patch.syncEnabled ?? account.syncEnabled,
+        syncMode: patch.syncMode ?? account.syncMode,
+        syncIntervalMinutes: patch.syncIntervalMinutes ?? account.syncIntervalMinutes,
+      })
+      await loadAccounts()
+    } catch {
+      setSettingsError("同步设置保存失败。")
+    }
   }
 
   const handleUpdateNotificationSettings = async (patch: Partial<Omit<MailNotificationSettings, "workspaceId" | "updatedAt">>) => {
     // 通知偏好立即保存，下一封新邮件或下一条提醒触发时生效。
-    const saved = await saveMailNotificationSettings(patch)
-    setNotificationSettings(saved)
+    try {
+      setSettingsError(null)
+      const saved = await saveMailNotificationSettings(patch)
+      setNotificationSettings(saved)
+    } catch {
+      setSettingsError("邮件通知设置保存失败。")
+    }
   }
 
   const handleDeleteRule = async (ruleId: string) => {
-    await deleteMailRule(ruleId)
-    await loadRules()
+    try {
+      setSettingsError(null)
+      await deleteMailRule(ruleId)
+      await loadRules()
+    } catch {
+      setSettingsError("删除邮件规则失败。")
+    }
   }
 
   const handleToggleRule = async (rule: MailRuleRecord, enabled: boolean) => {
     // 启停规则只改配置，不重新处理历史邮件，避免误操作造成大量移动。
-    await saveMailRule({ ...rule, enabled, applyExisting: false })
-    await loadRules()
+    try {
+      setSettingsError(null)
+      await saveMailRule({ ...rule, enabled, applyExisting: false })
+      await loadRules()
+    } catch {
+      setSettingsError("更新邮件规则失败。")
+    }
   }
 
   const handleSaveEditingRule = async (rule: MailRuleRecord) => {
@@ -749,7 +896,9 @@ export function MailSettingsPanel() {
 
   return (
     <Card>
-      <CardContent className="flex flex-col gap-4 p-6">
+      <CardContent className="@container flex min-w-0 flex-col gap-4 p-4">
+        {settingsError ? <p role="alert" className="text-sm text-destructive">{settingsError}</p> : null}
+        {settingsResult && !settingsError ? <p role="status" className="text-sm text-muted-foreground">{settingsResult}</p> : null}
         <div className="rounded-lg border bg-muted/10 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
@@ -757,18 +906,20 @@ export function MailSettingsPanel() {
                 <Bell className="size-4 text-muted-foreground" />
                 <h2 className="text-lg font-semibold">邮件通知</h2>
               </div>
-              <p className="mt-1 text-sm text-muted-foreground">新邮件和“提醒我”会使用系统通知，点击通知会打开对应邮件。</p>
             </div>
             <Switch
+              aria-label="邮件通知"
+              disabled={!notificationSettings}
               checked={notificationSettings?.enabled ?? true}
               onCheckedChange={(checked) => void handleUpdateNotificationSettings({ enabled: checked })}
             />
           </div>
 
-          <div className="mt-4 grid gap-3 md:grid-cols-4">
+          <div className="mt-4 grid gap-3 @min-[320px]:grid-cols-2 @min-[680px]:grid-cols-4">
             <div className="flex items-center justify-between gap-3 rounded-md border bg-background px-3 py-2">
               <Label className="text-sm">仅收件箱</Label>
               <Switch
+                aria-label="仅收件箱"
                 checked={notificationSettings?.inboxOnly ?? true}
                 disabled={!notificationSettings?.enabled}
                 onCheckedChange={(checked) => void handleUpdateNotificationSettings({ inboxOnly: checked })}
@@ -777,6 +928,7 @@ export function MailSettingsPanel() {
             <div className="flex items-center justify-between gap-3 rounded-md border bg-background px-3 py-2">
               <Label className="text-sm">显示摘要</Label>
               <Switch
+                aria-label="显示摘要"
                 checked={notificationSettings?.includeBodyPreview ?? false}
                 disabled={!notificationSettings?.enabled}
                 onCheckedChange={(checked) => void handleUpdateNotificationSettings({ includeBodyPreview: checked })}
@@ -804,7 +956,6 @@ export function MailSettingsPanel() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold">邮箱账号</h2>
-            <p className="mt-1 text-sm text-muted-foreground">这里配置支持 IMAP/SMTP 的邮箱账号，配置后左侧邮件目录会自动出现账号和文件夹。</p>
           </div>
           <AccountDialog
             open={accountDialogOpen}
@@ -824,14 +975,12 @@ export function MailSettingsPanel() {
             <Archive className="size-4 text-muted-foreground" />
             <h2 className="text-lg font-semibold">自动规则与屏蔽</h2>
           </div>
-          <p className="mt-1 text-sm text-muted-foreground">在邮件列表右键可创建自动归档规则，也可以屏蔽发件人。</p>
-          {settingsResult ? <div className="mt-3 rounded-md border bg-background px-3 py-2 text-sm text-muted-foreground">{settingsResult}</div> : null}
+          <p className="mt-1 text-sm text-muted-foreground">在邮件列表右键添加规则。</p>
 
           {rules.length === 0 ? (
             <Empty className="mt-3 rounded-md border border-dashed py-8">
               <EmptyHeader>
                 <EmptyTitle>暂无规则</EmptyTitle>
-                <EmptyDescription>创建后，新邮件同步时会自动应用这些规则。</EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : (
@@ -848,16 +997,16 @@ export function MailSettingsPanel() {
                           {rule.ruleType === "block" ? "屏蔽" : "归档"}
                         </Badge>
                         <Badge variant={rule.enabled ? "default" : "outline"}>{rule.enabled ? "启用" : "停用"}</Badge>
-                        <span className="truncate text-sm font-medium">{rule.name}</span>
+                        <span className="min-w-0 break-words text-sm font-medium">{rule.name}</span>
                       </div>
-                      <p className="mt-1 truncate text-xs text-muted-foreground">
+                      <p className="mt-1 break-words text-xs text-muted-foreground">
                         {account?.emailAddress || "全局"} · {rule.field} {rule.operator === "equals" ? "等于" : "包含"} “{rule.value}”
                       </p>
-                      <p className="mt-1 truncate text-xs text-muted-foreground">
+                      <p className="mt-1 break-words text-xs text-muted-foreground">
                         {rule.ruleType === "block" ? "动作：移动到垃圾邮件" : `动作：移动到 ${target?.name || "未选择文件夹"}`}
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Switch checked={rule.enabled} onCheckedChange={(checked) => void handleToggleRule(rule, checked)} />
                       <Button variant="outline" size="sm" onClick={() => setEditingRule(rule)}>
                         编辑
@@ -881,7 +1030,6 @@ export function MailSettingsPanel() {
                 <Inbox className="size-5" />
               </EmptyMedia>
               <EmptyTitle>还没有邮箱账号</EmptyTitle>
-              <EmptyDescription>添加账号后可以在邮件页同步、阅读和发送邮件。</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
@@ -903,16 +1051,17 @@ export function MailSettingsPanel() {
                     {account.lastSyncAt ? <p className="mt-1 text-xs text-muted-foreground">最近同步：{formatMailDate(account.lastSyncAt)}</p> : null}
                     {account.lastError ? <p className="mt-1 text-xs text-destructive">{account.lastError}</p> : null}
                   </div>
-                  <Button variant="destructive" size="sm" onClick={() => void handleDeleteAccount(account.id)}>
+                  <Button variant="destructive" size="sm" onClick={() => { setSettingsError(null); setAccountToDelete(account) }}>
                     <Trash2 className="size-4" />
                     删除
                   </Button>
                 </div>
 
-                <div className="grid gap-3 rounded-md bg-muted/20 p-3 md:grid-cols-[160px_180px_160px_1fr]">
+                <div className="grid gap-3 rounded-md bg-muted/20 p-3 @min-[360px]:grid-cols-2 @min-[720px]:grid-cols-4">
                   <div className="flex items-center justify-between gap-3 rounded-md border bg-background px-3 py-2">
                     <Label className="text-sm">启用同步</Label>
                     <Switch
+                      aria-label={`启用 ${account.emailAddress} 的同步`}
                       checked={account.syncEnabled}
                       onCheckedChange={(checked) => void handleUpdateSyncSettings(account, { syncEnabled: checked })}
                     />
@@ -967,6 +1116,27 @@ export function MailSettingsPanel() {
             ))}
           </div>
         )}
+        <AlertDialog open={Boolean(accountToDelete)} onOpenChange={(open) => {
+          if (!open && !deletingAccount) setAccountToDelete(null)
+        }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>删除邮箱账号？</AlertDialogTitle>
+              <AlertDialogDescription>将从 HoraSpace 移除 {accountToDelete?.emailAddress} 的账号配置。</AlertDialogDescription>
+            </AlertDialogHeader>
+            {settingsError ? <p role="alert" className="text-sm text-destructive">{settingsError}</p> : null}
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={deletingAccount}>取消</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" disabled={deletingAccount}
+                onClick={(event) => {
+                  event.preventDefault()
+                  if (accountToDelete) void handleDeleteAccount(accountToDelete.id)
+                }}>
+                {deletingAccount ? "删除中…" : "删除账号"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
         <RuleEditDialog
           open={Boolean(editingRule)}
           rule={editingRule}
@@ -1415,7 +1585,7 @@ function MessageDetail({
   }
 
   return (
-    <div className="hidden min-h-0 bg-muted/10 md:flex md:flex-col">
+    <div className="flex min-h-0 flex-1 flex-col bg-muted/10">
       <div className="border-b bg-background/90 p-4 backdrop-blur">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
@@ -1428,8 +1598,12 @@ function MessageDetail({
             <p className="mt-1 truncate text-sm text-muted-foreground">
               {message.from[0]?.name || message.from[0]?.address || "未知发件人"} · {formatMailDate(message.receivedAt)}
             </p>
+            {/* 收件人与抄送可换行，邮件地址不会被截断。 */}
+            {message.to.length ? <p className="break-all text-xs text-muted-foreground">收件人 {message.to.map(({ address }) => address).join("、")}</p> : null}
+            {message.cc.length ? <p className="break-all text-xs text-muted-foreground">抄送 {message.cc.map(({ address }) => address).join("、")}</p> : null}
+            {message.lastError ? <p role="status" className="text-sm text-destructive">{message.lastError}</p> : null}
           </div>
-          <Button variant="ghost" size="icon" onClick={() => onToggleStar(message)}>
+          <Button variant="ghost" size="icon" aria-label={message.isStarred ? "取消星标" : "添加星标"} onClick={() => onToggleStar(message)}>
             <Star className={cn("size-4", message.isStarred && "fill-current")} />
           </Button>
         </div>
@@ -1438,7 +1612,25 @@ function MessageDetail({
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
         <Card className="shadow-sm">
           <CardContent className="p-5">
-            <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-6">{message.body.textBody || "这封邮件还没有离线正文。"}</pre>
+            {message.body.textBody ? (
+              <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-6">{message.body.textBody}</pre>
+            ) : message.body.htmlBody ? (
+              // 纯 HTML 邮件：净化后放入无脚本 sandbox iframe 渲染，避免脚本执行与远程内容影响主页面。
+              <iframe
+                title="邮件正文"
+                sandbox=""
+                srcDoc={sanitizeMailHtml(message.body.htmlBody)}
+                className="w-full min-h-[320px] border-0 bg-transparent"
+                onLoad={(event) => {
+                  const doc = event.currentTarget.contentDocument
+                  if (doc?.body) {
+                    event.currentTarget.style.height = `${doc.body.scrollHeight + 32}px`
+                  }
+                }}
+              />
+            ) : (
+              <p className="text-sm text-muted-foreground">这封邮件还没有离线正文。</p>
+            )}
           </CardContent>
         </Card>
 
@@ -1446,14 +1638,65 @@ function MessageDetail({
           <div className="space-y-2">
             <div className="text-sm font-medium">附件</div>
             {message.attachments.map((attachment) => (
-              <div key={attachment.id} className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
-                <span className="truncate">{attachment.filename}</span>
-                <Badge variant="secondary">{Math.ceil(attachment.size / 1024)} KB</Badge>
-              </div>
+              <AttachmentRow key={attachment.id} attachment={attachment} />
             ))}
           </div>
         ) : null}
       </div>
+    </div>
+  )
+}
+
+// 邮件 HTML 净化：配合 sandbox iframe 双保险，防止营销邮件的脚本/事件属性进入渲染层。
+function sanitizeMailHtml(html: string): string {
+  if (typeof window === "undefined") return ""
+  return DOMPurify.sanitize(html, { USE_PROFILES: { html: true } })
+}
+
+// 附件行：支持用系统默认应用打开与另存为，失败时在行内展示原因。
+function AttachmentRow({ attachment }: {
+  attachment: { id: string; filename: string; size: number; cachePath: string | null }
+}) {
+  const [error, setError] = React.useState<string | null>(null)
+  const [busy, setBusy] = React.useState(false)
+
+  const run = async (action: () => unknown) => {
+    setError(null)
+    setBusy(true)
+    try {
+      await action()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "操作失败")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
+      <span className="min-w-0 flex-1 truncate">{attachment.filename}</span>
+      <div className="flex items-center gap-2">
+        <Badge variant="secondary">{Math.ceil(attachment.size / 1024)} KB</Badge>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void run(() => window.horaDB?.openMailAttachment({ cachePath: attachment.cachePath }))}
+        >
+          打开
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void run(() => window.horaDB?.saveMailAttachmentAs({ cachePath: attachment.cachePath, fileName: attachment.filename }))}
+        >
+          另存为
+        </Button>
+      </div>
+      {error ? <p className="w-full text-xs text-destructive dark:text-red-400">{error}</p> : null}
     </div>
   )
 }
@@ -1467,6 +1710,7 @@ function ComposeDialog({
   onOpenChange,
   onSaveDraft,
   onSend,
+  sendError,
 }: {
   open: boolean
   accounts: MailAccountRecord[]
@@ -1476,6 +1720,7 @@ function ComposeDialog({
   onOpenChange: (open: boolean) => void
   onSaveDraft: () => void
   onSend: () => void
+  sendError: string
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1520,7 +1765,8 @@ function ComposeDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={onSaveDraft}>
+          {sendError ? <p role="alert" className="text-sm text-destructive">{sendError}</p> : null}
+          <Button variant="outline" onClick={onSaveDraft} disabled={sending}>
             保存草稿
           </Button>
           <Button onClick={onSend} disabled={sending || !draft.accountId || !draft.to}>

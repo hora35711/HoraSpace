@@ -60,6 +60,9 @@ export function NavMail(_props: NavMailProps) {
   const [accounts, setAccounts] = React.useState<MailTreeAccount[]>([])
   const [reminderCount, setReminderCount] = React.useState(0)
   const [loading, setLoading] = React.useState(true)
+  // 文件夹操作失败时保持弹窗和用户输入。
+  const [folderError, setFolderError] = React.useState("")
+  const [folderBusy, setFolderBusy] = React.useState(false)
   const [folderDialog, setFolderDialog] = React.useState<{ mode: "create" | "rename"; accountId: string; folder?: MailFolderRecord } | null>(null)
   const [deleteCandidate, setDeleteCandidate] = React.useState<MailFolderRecord | null>(null)
   const [folderName, setFolderName] = React.useState("")
@@ -82,25 +85,35 @@ export function NavMail(_props: NavMailProps) {
 
   const openCreateFolder = React.useCallback((accountId: string) => {
     setFolderName("")
+    setFolderError("")
     setFolderDialog({ mode: "create", accountId })
   }, [])
 
   const openRenameFolder = React.useCallback((accountId: string, folder: MailFolderRecord) => {
     setFolderName(folder.name)
+    setFolderError("")
     setFolderDialog({ mode: "rename", accountId, folder })
   }, [])
 
   const handleSubmitFolder = React.useCallback(async () => {
-    if (!folderDialog || !folderName.trim()) return
-    if (folderDialog.mode === "create") {
-      await createMailFolder({ accountId: folderDialog.accountId, name: folderName.trim() })
-    } else if (folderDialog.folder) {
-      await renameMailFolder({ folderId: folderDialog.folder.id, name: folderName.trim() })
+    if (!folderDialog || !folderName.trim() || folderBusy) return
+    setFolderBusy(true)
+    setFolderError("")
+    try {
+      if (folderDialog.mode === "create") {
+        await createMailFolder({ accountId: folderDialog.accountId, name: folderName.trim() })
+      } else if (folderDialog.folder) {
+        await renameMailFolder({ folderId: folderDialog.folder.id, name: folderName.trim() })
+      }
+      setFolderDialog(null)
+      setFolderName("")
+      await loadTree()
+    } catch (error) {
+      setFolderError(error instanceof Error ? error.message : "保存文件夹失败，请重试。")
+    } finally {
+      setFolderBusy(false)
     }
-    setFolderDialog(null)
-    setFolderName("")
-    await loadTree()
-  }, [folderDialog, folderName, loadTree])
+  }, [folderDialog, folderName, folderBusy, loadTree])
 
   const handleDeleteFolder = React.useCallback(async () => {
     if (!deleteCandidate) return
@@ -164,6 +177,10 @@ export function NavMail(_props: NavMailProps) {
                           <span className="truncate">{account.displayName || account.emailAddress}</span>
                         </SidebarMenuButton>
                       </CollapsibleTrigger>
+                      {/* 新建文件夹入口同时适用于触屏和键盘。 */}
+                      <Button variant="ghost" size="icon-sm" aria-label="新建文件夹" onClick={() => openCreateFolder(account.id)}>
+                        <FolderPlus />
+                      </Button>
                     </div>
                   </ContextMenuTrigger>
                   <ContextMenuContent>
@@ -208,6 +225,12 @@ export function NavMail(_props: NavMailProps) {
                               ) : null}
                             </ContextMenuContent>
                           </ContextMenu>
+                          {folder.role === "custom" ? (
+                            <Button className="absolute right-7 top-0.5" variant="ghost" size="icon-sm"
+                              aria-label={`重命名文件夹 ${folder.name}`} onClick={() => openRenameFolder(account.id, folder)}>
+                              <Pencil />
+                            </Button>
+                          ) : null}
                           {folder.unreadCount > 0 ? <SidebarMenuBadge>{folder.unreadCount}</SidebarMenuBadge> : null}
                         </SidebarMenuItem>
                       )
@@ -220,7 +243,7 @@ export function NavMail(_props: NavMailProps) {
         </SidebarMenu>
       </SidebarGroupContent>
 
-      <Dialog open={Boolean(folderDialog)} onOpenChange={(open) => !open && setFolderDialog(null)}>
+      <Dialog open={Boolean(folderDialog)} onOpenChange={(open) => !open && !folderBusy && setFolderDialog(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{folderDialog?.mode === "rename" ? "重命名文件夹" : "新建文件夹"}</DialogTitle>
@@ -228,6 +251,7 @@ export function NavMail(_props: NavMailProps) {
           </DialogHeader>
           <Input
             autoFocus
+            aria-label="文件夹名称"
             placeholder="例如：报销专用"
             value={folderName}
             onChange={(event) => setFolderName(event.target.value)}
@@ -235,11 +259,12 @@ export function NavMail(_props: NavMailProps) {
               if (event.key === "Enter") void handleSubmitFolder()
             }}
           />
+          {folderError ? <p role="alert" className="text-destructive">{folderError}</p> : null}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setFolderDialog(null)}>
+            <Button variant="outline" disabled={folderBusy} onClick={() => setFolderDialog(null)}>
               取消
             </Button>
-            <Button onClick={() => void handleSubmitFolder()} disabled={!folderName.trim()}>
+            <Button onClick={() => void handleSubmitFolder()} disabled={folderBusy || !folderName.trim()}>
               保存
             </Button>
           </DialogFooter>

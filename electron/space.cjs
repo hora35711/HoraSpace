@@ -8,7 +8,8 @@ let registryCache = null
 
 const SPACE_REGISTRY_VERSION = 1
 const DEFAULT_SPACE_ID = "space_default"
-const SPACE_MANAGED_ENTRIES = ["hora.db", "vault", "plugins"]
+// 邮件缓存和加密同步日志随空间迁移；新路径继续使用原令牌与同步基线。
+const SPACE_MANAGED_ENTRIES = ["hora.db", "vault", "plugins", "mail-cache", ".hora-git-sync"]
 
 // 账号级配置目录：和空间数据目录分离，放全局配置与空间注册表。
 function getHoraConfigPath() {
@@ -46,17 +47,15 @@ function ensureSpaceLayout(spacePath) {
   fs.mkdirSync(spacePath, { recursive: true })
   fs.mkdirSync(path.join(spacePath, "vault", "notes"), { recursive: true })
   fs.mkdirSync(path.join(spacePath, "plugins"), { recursive: true })
+  fs.mkdirSync(path.join(spacePath, "mail-cache"), { recursive: true })
 }
 
 // 判断空间目录是否已有真实数据。
 function hasSpaceData(spacePath) {
-  const dbPath = path.join(spacePath, "hora.db")
-  const vaultPath = path.join(spacePath, "vault")
-  const pluginsPath = path.join(spacePath, "plugins")
-  return fs.existsSync(dbPath) || fs.existsSync(vaultPath) || fs.existsSync(pluginsPath)
+  return SPACE_MANAGED_ENTRIES.some((entry) => fs.existsSync(path.join(spacePath, entry)))
 }
 
-// Hora 只拥有空间根目录下这三项，迁移和删除都不能碰用户放在同级目录里的其它文件。
+// Hora 只拥有空间根目录下这几项，迁移和删除都不能碰用户放在同级目录里的其它文件。
 function getManagedSpaceEntryPaths(spacePath) {
   return SPACE_MANAGED_ENTRIES.map((entry) => ({
     name: entry,
@@ -84,28 +83,46 @@ function assertTargetOutsideManagedSources(sourceRootPath, targetRootPath) {
   }
 }
 
-// 只移动 Hora 管理的数据项，保留原目录下用户自己的其它文件。
-function moveManagedSpaceEntries(sourceRootPath, targetRootPath) {
-  for (const entry of getManagedSpaceEntryPaths(sourceRootPath)) {
-    if (!fs.existsSync(entry.sourcePath)) continue
-    const targetPath = path.join(targetRootPath, entry.name)
-    fs.cpSync(entry.sourcePath, targetPath, { recursive: true, force: false })
-  }
+// 只复制 Hora 管理的数据项到目标，保留原目录下用户自己的其它文件。
+// 复制中途失败时回滚已复制的部分，源数据保持完整。
+function copyManagedSpaceEntries(sourceRootPath, targetRootPath) {
+  const copiedEntries = []
 
-  for (const entry of getManagedSpaceEntryPaths(sourceRootPath)) {
-    if (fs.existsSync(entry.sourcePath)) {
-      fs.rmSync(entry.sourcePath, { recursive: true, force: true })
+  try {
+    for (const entry of getManagedSpaceEntryPaths(sourceRootPath)) {
+      if (!fs.existsSync(entry.sourcePath)) continue
+      const targetPath = path.join(targetRootPath, entry.name)
+      fs.cpSync(entry.sourcePath, targetPath, { recursive: true, force: false })
+      copiedEntries.push(targetPath)
     }
+  } catch (error) {
+    for (const targetPath of copiedEntries) {
+      try {
+        fs.rmSync(targetPath, { recursive: true, force: true })
+      } catch {
+        // 回滚失败保留日志即可，注册表仍指向源目录，数据不会丢。
+      }
+    }
+    throw error
   }
 }
 
-// 删除空间时也只删除 Hora 管理的数据项，不删除空间根目录本身。
+// 删除空间时把 Hora 管理的数据项移入备份目录（.hora-deleted-<时间戳>）而不是直接删除。
+// 用户误删后仍可从磁盘手工恢复；空间根目录本身和用户自己的其它文件不受影响。
 function removeManagedSpaceEntries(spacePath) {
+  const backupDir = path.join(spacePath, `.hora-deleted-${Date.now()}`)
+  let backupCreated = false
+
   for (const entry of getManagedSpaceEntryPaths(spacePath)) {
-    if (fs.existsSync(entry.sourcePath)) {
-      fs.rmSync(entry.sourcePath, { recursive: true, force: true })
+    if (!fs.existsSync(entry.sourcePath)) continue
+    if (!backupCreated) {
+      fs.mkdirSync(backupDir, { recursive: true })
+      backupCreated = true
     }
+    fs.renameSync(entry.sourcePath, path.join(backupDir, entry.name))
   }
+
+  return backupCreated ? backupDir : null
 }
 
 // 标准化空间记录：补齐默认字段并做最小清洗。
@@ -184,7 +201,15 @@ function loadSpaceRegistry() {
   try {
     const raw = JSON.parse(fs.readFileSync(registryPath, "utf8"))
     registryCache = normalizeRegistry(raw)
-  } catch {
+  } catch (error) {
+    // 注册表损坏（断电/磁盘满导致写一半）时先备份原文件，绝不静默覆盖，方便用户手工恢复。
+    const corruptPath = `${registryPath}.corrupt-${Date.now()}`
+    try {
+      fs.renameSync(registryPath, corruptPath)
+      console.error(`[hora] 空间注册表损坏，已备份到 ${corruptPath}`, error)
+    } catch (renameError) {
+      console.error("[hora] 空间注册表损坏且无法备份:", renameError)
+    }
     registryCache = buildDefaultRegistry()
     saveSpaceRegistry(registryCache)
   }
@@ -202,10 +227,29 @@ function loadSpaceRegistry() {
 }
 
 // 保存注册表：账号级配置写回全局 config 目录。
+// 原子写入（临时文件 + fsync + rename），断电/磁盘满不会留下半截 JSON。
 function saveSpaceRegistry(registry) {
   ensureConfigPath()
   const normalized = normalizeRegistry(registry)
-  fs.writeFileSync(getSpaceRegistryPath(), JSON.stringify(normalized, null, 2), "utf8")
+  const registryPath = getSpaceRegistryPath()
+  const tempPath = `${registryPath}.hora-tmp-${process.pid}`
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(normalized, null, 2), "utf8")
+    const fd = fs.openSync(tempPath, "r")
+    try {
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tempPath, registryPath)
+  } catch (error) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
+    } catch {
+      // 清理临时文件失败不影响原始错误上报。
+    }
+    throw error
+  }
   registryCache = normalized
   return normalized
 }
@@ -350,7 +394,7 @@ function deleteSpace(spaceId) {
   return true
 }
 
-// 迁移当前空间到新路径：只移动 hora.db、vault、plugins，不能移动用户自己的同级文件。
+// 迁移当前空间到新路径：只移动 Hora 管理的数据，保留用户放在同级的文件。
 function moveCurrentSpaceRootPath(targetRootPath) {
   const currentSpace = getCurrentSpace()
   if (!currentSpace) {
@@ -371,7 +415,11 @@ function moveCurrentSpaceRootPath(targetRootPath) {
   fs.mkdirSync(nextRootPath, { recursive: true })
   assertTargetOutsideManagedSources(sourceRootPath, nextRootPath)
   assertManagedTargetsAvailable(nextRootPath)
-  moveManagedSpaceEntries(sourceRootPath, nextRootPath)
+
+  // 迁移顺序必须是：复制 -> 原子写注册表（提交点）-> 最后删除源。
+  // 任一步之前断电/失败，注册表都仍指向源目录，数据不会“看起来全空”；
+  // 注册表提交后断电，最多留下源目录冗余副本，不影响使用。
+  copyManagedSpaceEntries(sourceRootPath, nextRootPath)
   ensureSpaceLayout(nextRootPath)
 
   const registry = loadSpaceRegistry()
@@ -382,6 +430,18 @@ function moveCurrentSpaceRootPath(targetRootPath) {
       : space,
   )
   saveSpaceRegistry(registry)
+
+  try {
+    for (const entry of getManagedSpaceEntryPaths(sourceRootPath)) {
+      if (fs.existsSync(entry.sourcePath)) {
+        fs.rmSync(entry.sourcePath, { recursive: true, force: true })
+      }
+    }
+  } catch (error) {
+    // 源目录清理失败只留下冗余副本，注册表已指向新目录，不影响正常使用。
+    console.error("[hora] 迁移后清理源目录失败(不影响使用):", error)
+  }
+
   return getCurrentSpace()
 }
 

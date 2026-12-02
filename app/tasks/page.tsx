@@ -3,6 +3,7 @@
 // 全局 Tasks 页面：跨项目展示同一张 tasks 表中的执行项。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useRouter } from "next/navigation"
 import Link from "next/link"
 import {
   Check,
@@ -13,6 +14,7 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  Trash2,
   X,
 } from "lucide-react"
 
@@ -41,6 +43,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -64,6 +67,8 @@ import {
 } from "@/lib/project-style"
 import {
   createTask,
+  deleteTask,
+  restoreTask,
   listAllTasks,
   listProjects,
   listRequirementsByProject,
@@ -76,6 +81,9 @@ import {
   type TaskRecord,
   type TaskStatus,
 } from "@/lib/hora-db"
+import { useT } from "@/lib/app-language"
+import { formatDate, getDateRangeError } from "@/lib/format-date"
+import { ShimmerBlock } from "@/components/ui/shimmer"
 
 const TASK_STATUS_TEXT = TASK_STATUS_LABEL
 const PRIORITY_TEXT = PRIORITY_LABEL
@@ -105,16 +113,31 @@ function createDefaultTaskForm(projectId = "", requirementId = "") {
 }
 
 export default function TasksPage() {
+  const router = useRouter()
+  const t = useT()
   const [projects, setProjects] = useState<ProjectRecord[]>([])
   const [requirements, setRequirements] = useState<RequirementRecord[]>([])
   const [tasks, setTasks] = useState<TaskRecord[]>([])
   const [filters, setFilters] = useState<TaskFilters>(EMPTY_FILTERS)
   const [taskDialogMode, setTaskDialogMode] = useState<"create" | "edit" | null>(null)
+  // 弹窗内错误与提交状态：校验失败/保存失败时保持弹窗打开并在内部提示。
+  // 保留最近一次删除的任务，允许立即撤销。
+  const [lastDeletedTask, setLastDeletedTask] = useState<TaskRecord | null>(null)
+  const [taskFormError, setTaskFormError] = useState<string | null>(null)
+  const [taskSaving, setTaskSaving] = useState(false)
   const [editingTask, setEditingTask] = useState<TaskRecord | null>(null)
   const [selectedTask, setSelectedTask] = useState<TaskRecord | null>(null)
   const [taskForm, setTaskForm] = useState(() => createDefaultTaskForm())
   const [error, setError] = useState<string | null>(null)
+  // 首次加载标志：数据返回前显示骨架屏，避免闪现“暂无任务”空态。
+  const [initialLoading, setInitialLoading] = useState(true)
   const filtersRef = useRef<TaskFilters>(EMPTY_FILTERS)
+
+  // 是否存在生效中的筛选条件：空态文案据此区分“无数据”与“筛选无结果”。
+  const hasActiveFilters = useMemo(
+    () => Boolean(filters.projectId || filters.requirementId || (filters.statuses && filters.statuses.length > 0)),
+    [filters],
+  )
 
   const refreshTasks = useCallback(
     async (nextFilters?: TaskFilters) => {
@@ -145,6 +168,8 @@ export default function TasksPage() {
         await refreshTasks(savedFilters)
       } catch (err) {
         setError(err instanceof Error ? err.message : "加载任务失败")
+      } finally {
+        setInitialLoading(false)
       }
     }
 
@@ -222,6 +247,7 @@ export default function TasksPage() {
 
   const openCreateTask = () => {
     setError(null)
+    setTaskFormError(null)
     const defaultProjectId = filters.projectId || projects[0]?.id || ""
     const defaultRequirementId =
       requirements.find((requirement) => requirement.projectId === defaultProjectId)?.id || ""
@@ -232,6 +258,7 @@ export default function TasksPage() {
 
   const openEditTask = (task: TaskRecord) => {
     setError(null)
+    setTaskFormError(null)
     setEditingTask(task)
     setTaskDialogMode("edit")
     setTaskForm({
@@ -251,11 +278,35 @@ export default function TasksPage() {
     setSelectedTask(task)
   }
 
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (url.searchParams.get("create") !== "1") return
+    url.searchParams.delete("create")
+    window.history.replaceState(null, "", url)
+    openCreateTask()
+    // 创建入口只在首次进入页面时消费。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const handleSaveTask = async () => {
+    const dateError = getDateRangeError(taskForm)
+    if (dateError) {
+      setTaskFormError(dateError)
+      return
+    }
     const title = taskForm.title.trim()
     const projectId = taskForm.projectId.trim()
-    if (!title || !projectId) return
+    if (!title) {
+      setTaskFormError("请填写任务标题")
+      return
+    }
+    if (!projectId) {
+      setTaskFormError("请先选择所属项目")
+      return
+    }
 
+    setTaskFormError(null)
+    setTaskSaving(true)
     try {
       setError(null)
       if (taskDialogMode === "create") {
@@ -290,7 +341,10 @@ export default function TasksPage() {
       setTaskDialogMode(null)
       setEditingTask(null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存任务失败")
+      // 弹窗保持打开并在内部展示错误，用户输入不丢失。
+      setTaskFormError(err instanceof Error ? err.message : "保存任务失败")
+    } finally {
+      setTaskSaving(false)
     }
   }
 
@@ -298,24 +352,24 @@ export default function TasksPage() {
     <main className="flex h-[calc(100vh-4rem)] w-full flex-col overflow-hidden pt-1">
       <header className="flex shrink-0 items-start justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Tasks</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t("tasks")}</h1>
           <p className="mt-1 text-xs text-muted-foreground">
-            跨项目执行视图，数据来自同一张 tasks 表。
+            {t("tasksSubtitle")}
           </p>
         </div>
         <Button type="button" onClick={openCreateTask}>
           <Plus className="size-4" />
-          新建任务
+          {t("newTask")}
         </Button>
       </header>
 
-      {error ? <p className="mt-2 text-sm text-rose-600">{error}</p> : null}
+      {error ? <p role="alert" className="mt-2 text-sm text-destructive">{error}</p> : null}
 
       <section className="mt-3 shrink-0 rounded-xl border bg-card p-3 shadow-sm">
         <div className="mb-3 flex items-center justify-between gap-2 text-xs font-medium">
           <div className="flex items-center gap-2">
             <Filter className="size-3.5" />
-            筛选
+            {t("filter")}
           </div>
           <Button
             type="button"
@@ -324,7 +378,7 @@ export default function TasksPage() {
             onClick={() => void clearFilters()}
           >
             <RotateCcw className="size-3.5" />
-            清除选项
+            {t("clearFilters")}
           </Button>
         </div>
 
@@ -427,12 +481,27 @@ export default function TasksPage() {
         </div>
       </section>
 
-      <section className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-xl border bg-card shadow-sm">
+      {lastDeletedTask ? (
+        <div className="flex items-center gap-2 py-2 text-sm">
+          <span role="status">已删除「{lastDeletedTask.title}」</span>
+          <Button variant="outline" size="sm" onClick={async () => {
+            try {
+              if (!await restoreTask(lastDeletedTask.id)) throw new Error("无法恢复该任务")
+              setLastDeletedTask(null)
+              await refreshTasks()
+            } catch {
+              setError("任务恢复失败，请检查所属项目是否仍存在。")
+            }
+          }}>撤销删除</Button>
+        </div>
+      ) : null}
+
+      <section className="hora-task-table mt-3 min-h-0 flex-1 overflow-auto rounded-xl border bg-card shadow-sm [&_article]:[content-visibility:auto] [&_article]:[contain-intrinsic-size:auto_3rem]">
         <div
           className={cn(
             "sticky top-0 z-10 grid items-center gap-2 border-b bg-muted/50 px-4 py-2 text-xs font-medium text-muted-foreground dark:bg-muted/20",
 
-            TASK_TABLE_GRID
+            TASK_TABLE_GRID, "hora-task-table-header"
           )}
         >
           <span className="text-left">任务</span>
@@ -452,7 +521,7 @@ export default function TasksPage() {
           <span className="text-right">编辑</span>
         </div>
 
-        {tasks.map((task) => {
+        {!initialLoading && tasks.map((task) => {
           const done = task.isCompleted === 1 || task.status === "done"
 
           return (
@@ -461,7 +530,7 @@ export default function TasksPage() {
               className={cn(
                 "grid items-center gap-2 border-b px-4 py-3 text-sm transition-colors last:border-b-0 hover:bg-muted/30",
 
-                TASK_TABLE_GRID
+                TASK_TABLE_GRID, "hora-task-table-row"
               )}
             >
               <div className="flex min-w-0 items-center gap-3">
@@ -555,25 +624,59 @@ export default function TasksPage() {
               </span>
 
               <span className="text-center text-xs text-muted-foreground">
-                {task.updatedAt?.slice(0, 10)}
+                {formatDate(task.updatedAt)}
               </span>
 
-              <div className="flex justify-end">
+              <div className="flex justify-end gap-1">
                 <Button
                   type="button"
                   size="icon-sm"
                   variant="outline"
+                  aria-label={`编辑任务 ${task.title}`}
                   onClick={() => openEditTask(task)}
                 >
                   <Pencil className="size-3.5" />
                 </Button>
+                <DeleteTaskButton
+                  task={task}
+                  onDeleted={() => { setLastDeletedTask(task); void refreshTasks() }}
+                />
               </div>
             </article>
           )
         })}
       </section>
 
-      {tasks.length === 0 ? (
+      {initialLoading ? (
+        // 首次加载骨架：避免数据未返回前闪现“暂无任务”。
+        <div className="mt-3 space-y-2" aria-hidden="true">
+          {Array.from({ length: 6 }).map((_, index) => (
+            <ShimmerBlock key={index} className="h-12 rounded-lg" />
+          ))}
+        </div>
+      ) : tasks.length === 0 && hasActiveFilters ? (
+        // 筛选无结果与无数据分开提示：用户能看出是筛选条件导致的空。
+        <Empty className="mt-4 rounded-xl border border-dashed bg-card py-10 dark:bg-muted/10">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Filter className="size-4" />
+            </EmptyMedia>
+            <EmptyTitle>{t("noTasks")}</EmptyTitle>
+            <EmptyDescription>
+              {t("noTasksDescription")}
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent className="flex-row justify-center">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void clearFilters()}
+            >
+              {t("clearFilters")}
+            </Button>
+          </EmptyContent>
+        </Empty>
+      ) : tasks.length === 0 ? (
         <Empty className="mt-4 rounded-xl border border-dashed bg-card py-10 dark:bg-muted/10">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -583,18 +686,22 @@ export default function TasksPage() {
                 <Circle className="size-4" />
               )}
             </EmptyMedia>
-            <EmptyTitle>暂无任务</EmptyTitle>
+            <EmptyTitle>{t("noTasks")}</EmptyTitle>
             <EmptyDescription>
-              可以先创建任务，或者切换筛选条件看看其他状态。
+              {t("noTasksDescription")}
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row justify-center">
+            <Button type="button" onClick={openCreateTask}>
+              <Plus className="size-3.5" />
+              {t("newTask")}
+            </Button>
             <Button
               type="button"
               variant="outline"
               onClick={() => void clearFilters()}
             >
-              清除筛选
+              {t("clearFilters")}
             </Button>
           </EmptyContent>
         </Empty>
@@ -615,8 +722,16 @@ export default function TasksPage() {
           form={taskForm}
           projects={projects}
           requirements={taskFormRequirements}
+          error={taskFormError}
+          saving={taskSaving}
           onFormChange={setTaskForm}
           onSave={handleSaveTask}
+          onGoToProjects={() => {
+            setTaskDialogMode(null)
+            setEditingTask(null)
+            setTaskFormError(null)
+            router.push("/projects?list=1&create=1")
+          }}
         />
       </Dialog>
 
@@ -660,7 +775,11 @@ function TaskEditDialog(props: {
     completedAt: string
   }) => void
   onSave: () => Promise<void>
+  error: string | null
+  saving: boolean
+  onGoToProjects: () => void
 }) {
+  const t = useT()
   const selectedRequirements = props.form.projectId
     ? props.requirements.filter(
         (requirement) => requirement.projectId === props.form.projectId
@@ -670,17 +789,26 @@ function TaskEditDialog(props: {
   return (
     <DialogContent className="sm:max-w-md">
       <DialogHeader>
-        <DialogTitle>{props.mode === "create" ? "新建任务" : "编辑任务"}</DialogTitle>
+        <DialogTitle>{props.mode === "create" ? t("createTaskTitle") : t("editTaskTitle")}</DialogTitle>
         <DialogDescription>
           {props.mode === "create"
-            ? "填写任务标题、项目、需求和日期后即可创建。"
-            : "修改任务标题、描述、状态、优先级和归属信息。"}
+            ? t("createTaskDescription")
+            : t("editTaskDescription")}
         </DialogDescription>
       </DialogHeader>
 
+      {props.mode === "create" && props.projects.length === 0 ? (
+        <div className="space-y-3 rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+          <p>还没有项目，任务必须归属于一个项目。请先创建一个项目。</p>
+          <Button type="button" variant="outline" size="sm" onClick={props.onGoToProjects}>
+            去创建项目
+          </Button>
+        </div>
+      ) : null}
+
       <div className="space-y-4 py-2">
         <div className="space-y-2">
-          <Label htmlFor="task-title">标题</Label>
+          <Label htmlFor="task-title">{t("formTitle")}</Label>
           <Input
             id="task-title"
             value={props.form.title}
@@ -692,7 +820,7 @@ function TaskEditDialog(props: {
 
         <div className="grid gap-3 md:grid-cols-2">
           <div className="space-y-2">
-            <Label>项目</Label>
+            <Label>{t("formProject")}</Label>
             <Select
               value={props.form.projectId || undefined}
               onValueChange={(value) =>
@@ -724,7 +852,7 @@ function TaskEditDialog(props: {
           </div>
 
           <div className="space-y-2">
-            <Label>需求</Label>
+            <Label>{t("formRequirement")}</Label>
             <Select
               value={props.form.requirementId || ALL_FILTER_VALUE}
               onValueChange={(value) =>
@@ -735,10 +863,10 @@ function TaskEditDialog(props: {
               }
             >
               <SelectTrigger>
-                <SelectValue placeholder="无需求" />
+                <SelectValue placeholder={t("noRequirement")} />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ALL_FILTER_VALUE}>无需求</SelectItem>
+                <SelectItem value={ALL_FILTER_VALUE}>{t("noRequirement")}</SelectItem>
                 {selectedRequirements.map((requirement) => (
                   <SelectItem key={requirement.id} value={requirement.id}>
                     {requirement.title}
@@ -750,7 +878,7 @@ function TaskEditDialog(props: {
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="task-description">描述</Label>
+          <Label htmlFor="task-description">{t("formDescription")}</Label>
           <Textarea
             id="task-description"
             value={props.form.description}
@@ -765,7 +893,7 @@ function TaskEditDialog(props: {
 
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-2">
-            <Label>状态</Label>
+            <Label>{t("formStatus")}</Label>
             <Select
               value={props.form.status}
               onValueChange={(value) =>
@@ -789,7 +917,7 @@ function TaskEditDialog(props: {
           </div>
 
           <div className="space-y-2">
-            <Label>优先级</Label>
+            <Label>{t("formPriority")}</Label>
             <Select
               value={props.form.priority}
               onValueChange={(value) =>
@@ -816,7 +944,7 @@ function TaskEditDialog(props: {
         <div className="grid gap-3 md:grid-cols-3">
           <DatePickerField
             id="task-started-at"
-            label="开始日期"
+            label={t("formStartDate")}
             value={props.form.startedAt}
             onChange={(value) =>
               props.onFormChange({ ...props.form, startedAt: value })
@@ -824,7 +952,7 @@ function TaskEditDialog(props: {
           />
           <DatePickerField
             id="task-due-at"
-            label="计划结束"
+            label={t("formDueDate")}
             value={props.form.dueAt}
             onChange={(value) =>
               props.onFormChange({ ...props.form, dueAt: value })
@@ -832,7 +960,7 @@ function TaskEditDialog(props: {
           />
           <DatePickerField
             id="task-completed-at"
-            label="最终结束"
+            label={t("formCompletedDate")}
             value={props.form.completedAt}
             onChange={(value) =>
               props.onFormChange({ ...props.form, completedAt: value })
@@ -841,19 +969,74 @@ function TaskEditDialog(props: {
         </div>
       </div>
 
+      {props.error ? (
+        <p className="text-sm text-destructive dark:text-red-400">{props.error}</p>
+      ) : null}
+
       <DialogFooter>
         <DialogClose asChild>
           <Button type="button" variant="outline">
             取消
           </Button>
         </DialogClose>
-        <DialogClose asChild>
-          <Button type="button" onClick={() => void props.onSave()}>
-            {props.mode === "create" ? "创建" : "保存"}
-          </Button>
-        </DialogClose>
+        {/* 提交按钮不能包在 DialogClose 里：校验/保存失败时弹窗必须保持打开，用户输入不丢失。 */}
+        <Button
+          type="button"
+          disabled={props.saving || (props.mode === "create" && props.projects.length === 0)}
+          onClick={() => void props.onSave()}
+        >
+          {props.saving ? "保存中…" : props.mode === "create" ? "创建" : "保存"}
+        </Button>
       </DialogFooter>
     </DialogContent>
+  )
+}
+
+// 用持久的确认对话框代替计时二次点击，并保留错误供用户重试。
+function DeleteTaskButton(props: { task: TaskRecord; onDeleted: () => void }) {
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+
+  const handleDelete = async () => {
+    setBusy(true)
+    setError("")
+    try {
+      await deleteTask(props.task.id)
+      setOpen(false)
+      props.onDeleted()
+    } catch {
+      setError("删除任务失败，请重试。")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => {
+      if (busy) return
+      setOpen(next)
+      setError("")
+    }}>
+      <DialogTrigger asChild>
+        <Button type="button" size="icon-sm" variant="outline" aria-label={`删除任务 ${props.task.title}`}>
+          <Trash2 />
+        </Button>
+      </DialogTrigger>
+      <DialogContent showCloseButton={!busy}>
+        <DialogHeader>
+          <DialogTitle>删除任务</DialogTitle>
+          <DialogDescription>确认删除「{props.task.title}」？</DialogDescription>
+        </DialogHeader>
+        {error ? <p role="alert" className="text-destructive">{error}</p> : null}
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
+          <Button variant="destructive" disabled={busy} onClick={() => void handleDelete()}>
+            {busy ? "删除中…" : "删除任务"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

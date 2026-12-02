@@ -2,7 +2,7 @@
 const fs = require("node:fs")
 const path = require("node:path")
 const crypto = require("node:crypto")
-const { app, Notification, safeStorage } = require("electron")
+const { app, dialog, Notification, safeStorage, shell } = require("electron")
 const db = require("./db.cjs")
 
 const CREDENTIAL_SERVICE = "HoraSpace Mail"
@@ -424,6 +424,8 @@ function getMovedMessageUid(result, sourceUid) {
 // 批量移动邮件：按来源文件夹复用 IMAP 连接，成功后把本地文件夹和新 UID 一起写回。
 async function moveMailMessagesToFolder(messages, targetFolder) {
   if (!targetFolder?.isRemote) throw new Error("目标远端文件夹不存在")
+  // 禁止以来源账号的连接操作另一个账号的同名文件夹。
+  if (messages.some((message) => message?.accountId !== targetFolder.accountId)) throw new Error("目标文件夹属于另一个邮箱")
   const sourceGroups = new Map()
   let movedCount = 0
 
@@ -510,13 +512,14 @@ async function refreshRecentFlags(client, folder, total) {
   const startSeq = Math.max(1, Number(total || 0) - DEFAULT_SYNC_LIMIT + 1)
   for await (const message of client.fetch(`${startSeq}:*`, { uid: true, flags: true })) {
     const cached = db.findMailMessageByUid(folder.id, message.uid)
-    if (cached?.id) {
+    // 远端拉取不能覆盖尚未推送的本地已读和星标。
+    if (cached?.id && cached.pendingAction !== "update-flags") {
       db.updateMailMessageFlags(cached.id, Array.from(message.flags || []))
     }
   }
 }
 
-async function syncFolderMessages(client, account, folder) {
+async function syncFolderMessages(client, account, folder, historyQuery) {
   const { simpleParser } = requireMailDependency("mailparser")
   const lock = await client.getMailboxLock(folder.path)
 
@@ -530,11 +533,22 @@ async function syncFolderMessages(client, account, folder) {
     }
 
     const maxCachedUid = db.getMailFolderMaxUid(folder.id)
-    await refreshRecentFlags(client, folder, total)
+    if (!historyQuery) await refreshRecentFlags(client, folder, total)
 
     const startSeq = Math.max(1, total - DEFAULT_SYNC_LIMIT + 1)
-    const fetchRange = maxCachedUid > 0 ? `${maxCachedUid + 1}:*` : `${startSeq}:*`
-    const fetchOptions = maxCachedUid > 0 ? { uid: true } : {}
+    let fetchRange = maxCachedUid > 0 ? `${maxCachedUid + 1}:*` : `${startSeq}:*`
+    let fetchOptions = maxCachedUid > 0 ? { uid: true } : {}
+    if (historyQuery) {
+      // 历史加载按 UID 从近到远推进，搜索匹配正文、主题及收发件地址。
+      const query = historyQuery.search
+        ? { or: [{ subject: historyQuery.search }, { from: historyQuery.search }, { to: historyQuery.search }, { body: historyQuery.search }] }
+        : { all: true }
+      const uids = await client.search(query, { uid: true })
+      const cached = db.getMailFolderCachedUids(folder.id)
+      fetchRange = (uids || []).filter((uid) => !cached.has(Number(uid))).slice(-100)
+      if (!fetchRange.length) return 0
+      fetchOptions = { uid: true }
+    }
     let synced = 0
     let notified = 0
 
@@ -547,7 +561,7 @@ async function syncFolderMessages(client, account, folder) {
       size: true,
     }, fetchOptions)) {
       const parsed = await simpleParser(message.source)
-      const isNewMessage = maxCachedUid > 0 && Number(message.uid) > maxCachedUid
+      const isNewMessage = !historyQuery && maxCachedUid > 0 && Number(message.uid) > maxCachedUid
       const saved = db.upsertMailMessage({
         accountId: account.id,
         folderId: folder.id,
@@ -565,7 +579,7 @@ async function syncFolderMessages(client, account, folder) {
         flags: Array.from(message.flags || []),
         hasAttachments: parsed.attachments.length > 0,
         size: message.size || 0,
-      })
+      }, { skipCountRefresh: true })
 
       db.saveMailBody({
         messageId: saved.id,
@@ -581,6 +595,10 @@ async function syncFolderMessages(client, account, folder) {
       synced += 1
     }
 
+    // 整批同步结束后统一刷新一次文件夹计数，替代逐封 COUNT(*)。
+    db.refreshMailFolderCounts(folder.id)
+    if (historyQuery) return synced
+
     db.updateMailSyncState({
       accountId: account.id,
       folderId: folder.id,
@@ -592,6 +610,20 @@ async function syncFolderMessages(client, account, folder) {
     return synced
   } finally {
     lock.release()
+  }
+}
+
+// 用户按需下载旧邮件，历史收取不会重放新邮件规则和通知。
+async function loadMailHistory(input) {
+  const folder = db.getMailFolder(input?.folderId)
+  const account = folder ? db.getMailAccountInternal(folder.accountId) : null
+  if (!folder?.isRemote || !account) return 0
+  const client = createImapClient(account)
+  try {
+    await client.connect()
+    return await syncFolderMessages(client, account, folder, { search: String(input?.search || "").trim().slice(0, 200) })
+  } finally {
+    await client.logout().catch(() => {})
   }
 }
 
@@ -619,6 +651,8 @@ async function withMessageMailbox(messageId, callback) {
 // 对外：更新本地状态后推送 IMAP flags，失败时保留本地状态方便离线使用。
 async function updateMailMessageState(input) {
   const updated = db.updateMailMessageState(input)
+  // 归档、移动、删除意图优先保留，普通已读或星标操作不能清除它。
+  if (updated.pendingAction !== "update-flags") return updated
   try {
     await withMessageMailbox(input.messageId, async (client, message) => {
       if (typeof input.isRead === "boolean") {
@@ -660,7 +694,7 @@ async function moveMailMessage(input) {
   } catch (error) {
     const lastError = formatMailError(error)
     console.warn("[hora] move remote mail failed:", lastError)
-    return db.updateMailMessageSyncResult(input.messageId, { ok: false, pendingAction: "move", lastError })
+    return db.updateMailMessageSyncResult(input.messageId, { ok: false, pendingAction: `move:${input.targetFolderId}`, lastError })
   }
 }
 
@@ -890,7 +924,43 @@ async function reconcileRealtimeWatchers(accounts) {
 async function processPendingMailActions() {
   const pendingMessages = db.listPendingMailMessages(50)
   for (const message of pendingMessages) {
-    if (message.pendingAction !== "update-flags") continue
+    // 移动目标与原始 MIME 数据随待处理记录持久化，重试不重新发送邮件。
+    if (message.pendingAction?.startsWith("move:")) {
+      await moveMailMessage({ messageId: message.id, targetFolderId: message.pendingAction.slice(5) })
+      continue
+    }
+    if (message.pendingAction === "delete") {
+      await deleteMailMessage(message.id)
+      continue
+    }
+    if (message.pendingAction === "append-sent") {
+      try {
+        await appendSentMessage(message)
+      } catch (error) {
+        db.updateMailMessageSyncResult(message.id, {
+          ok: false,
+          pendingAction: message.rawCachePath ? "append-sent" : null,
+          lastError: formatMailError(error),
+        })
+      }
+      continue
+    }
+    if (message.pendingAction !== "update-flags") {
+      db.updateMailMessageSyncResult(message.id, { ok: false, lastError: "旧版操作缺少重试所需信息，请重新操作" })
+      continue
+    }
+
+    // 账号没有凭据时直接终止该动作的重试，避免“No password configured”每 60 秒无限重连刷日志。
+    const account = db.getMailAccountInternal(message.accountId)
+    if (!account || !account.credentialRef) {
+      db.updateMailMessageSyncResult(message.id, {
+        ok: false,
+        pendingAction: null,
+        lastError: "账号缺少凭据，已暂停远端同步",
+      })
+      continue
+    }
+
     try {
       await withMessageMailbox(message.id, async (client) => {
         if (message.isRead) {
@@ -944,6 +1014,9 @@ async function runScheduledSyncOnce() {
       }
     }
     processDueMailReminders()
+  } catch (error) {
+    // 任何调度环节的异常都不能逃逸成 uncaughtException，避免主进程反复刷 Socket timeout 日志。
+    console.error("[hora] 邮件调度异常:", error)
   } finally {
     schedulerRunning = false
   }
@@ -954,12 +1027,20 @@ function startMailScheduler() {
   if (schedulerTimer) return schedulerTimer
 
   schedulerTimer = setInterval(() => {
-    void runScheduledSyncOnce()
+    void runScheduledSyncOnce().catch((error) => {
+      console.error("[hora] 邮件调度异常:", error)
+    })
   }, 60 * 1000)
   reminderTimer = setInterval(() => {
-    processDueMailReminders()
+    try {
+      processDueMailReminders()
+    } catch (error) {
+      console.error("[hora] 邮件提醒调度异常:", error)
+    }
   }, 30 * 1000)
-  void runScheduledSyncOnce()
+  void runScheduledSyncOnce().catch((error) => {
+    console.error("[hora] 邮件调度异常:", error)
+  })
   return schedulerTimer
 }
 
@@ -975,52 +1056,132 @@ function stopMailScheduler() {
   }
 }
 
-// 对外：发送邮件。发送成功后保存到本地已发送文件夹，远端已发送追加留给后续增量同步校准。
+// 远端已发送文件夹可能由服务商自动归档，先按 Message-ID 检查现有副本。
+async function appendSentMessage(message) {
+  const folder = db.getMailFolder(message.folderId)
+  const account = db.getMailAccountInternal(message.accountId)
+  const source = resolveMailAttachmentPath(message.rawCachePath)
+  if (!folder?.isRemote || !account || !source) throw new Error("缺少已发送文件夹或原始邮件")
+  const client = createImapClient(account)
+  let lock
+  try {
+    await client.connect()
+    lock = await client.getMailboxLock(folder.path)
+    const existing = await client.search({ header: { "message-id": message.messageId } }, { uid: true })
+    if (!existing?.length) await client.append(folder.path, fs.readFileSync(source), ["\\Seen"])
+    db.updateMailMessageSyncResult(message.id, { ok: true })
+  } finally {
+    lock?.release()
+    await client.logout().catch(() => {})
+  }
+}
+
+// SMTP 成功后独立处理归档。归档错误会以警告返回，避免用户重发。
 async function sendMail(input) {
   const account = db.getMailAccountInternal(input.accountId)
   if (!account) throw new Error("邮件账号不存在")
-
-  const transport = createSmtpTransport(account)
-  const info = await transport.sendMail({
-    from: {
-      name: account.displayName || account.emailAddress,
-      address: account.emailAddress,
-    },
+  const id = require("node:crypto").randomUUID()
+  const messageId = `<${id}@${account.emailAddress.split("@").at(-1)}>`
+  const options = {
+    messageId,
+    from: { name: account.displayName || account.emailAddress, address: account.emailAddress },
     to: input.to,
     cc: input.cc,
-    bcc: input.bcc,
+    // 密送地址只加入 SMTP 信封，原始 MIME 中不包含 Bcc 头。
     subject: input.subject || "(无主题)",
     text: input.textBody || "",
     html: input.htmlBody || undefined,
     attachments: input.attachments || [],
+  }
+  const composer = require("nodemailer").createTransport({ streamTransport: true, buffer: true })
+  const composed = await composer.sendMail(options)
+  const sentFolder = db.listMailFolders(account.id).find((folder) => folder.role === "sent")
+  const transport = createSmtpTransport(account)
+  const info = await transport.sendMail({
+    envelope: { ...composed.envelope, to: [...composed.envelope.to, ...(input.bcc || [])] },
+    raw: composed.message,
+  })
+  let warning = info.rejected?.length ? "部分收件地址被邮件服务拒绝，请核对后再补发。" : null
+  if (!sentFolder) warning = [warning, "找不到已发送文件夹。"].filter(Boolean).join(" ")
+
+  try {
+    if (sentFolder) {
+      const rawCachePath = sentFolder.isRemote ? `sent/${id}.eml` : null
+      if (rawCachePath) {
+        const root = db.getMailCachePath()
+        fs.mkdirSync(path.join(root, "sent"), { recursive: true })
+        fs.writeFileSync(path.join(root, rawCachePath), composed.message)
+      }
+      const saved = db.upsertMailMessage({
+        accountId: account.id,
+        folderId: sentFolder.id,
+        messageId,
+        subject: options.subject,
+        from: [options.from],
+        to: (input.to || []).map((address) => ({ name: "", address })),
+        cc: (input.cc || []).map((address) => ({ name: "", address })),
+        bcc: (input.bcc || []).map((address) => ({ name: "", address })),
+        sentAt: new Date().toISOString(),
+        receivedAt: new Date().toISOString(),
+        snippet: options.text.slice(0, 180),
+        flags: ["\\Seen"],
+        isRead: true,
+        rawCachePath,
+        syncStatus: rawCachePath ? "pending" : "synced",
+        pendingAction: rawCachePath ? "append-sent" : null,
+      })
+      db.saveMailBody({ messageId: saved.id, textBody: options.text, htmlBody: options.html || "" })
+    }
+    if (input.draftId) db.deleteMailDraft(input.draftId)
+  } catch (error) {
+    console.warn("[hora] sent mail bookkeeping failed:", formatMailError(error))
+    warning = [warning, "邮件已发送，本地归档或草稿清理失败。"].filter(Boolean).join(" ")
+  }
+  return { ok: true, messageId, warning }
+}
+
+// 把邮件缓存中的相对路径解析为绝对路径，严格限制在 mail-cache 目录内，防止路径越界读取任意文件。
+function resolveMailAttachmentPath(cachePath) {
+  const clean = String(cachePath || "").trim()
+  if (!clean) return null
+  const absPath = path.resolve(db.getMailCachePath(), clean)
+  const cacheRoot = `${path.resolve(db.getMailCachePath())}${path.sep}`
+  if (!absPath.startsWith(cacheRoot)) return null
+  return fs.existsSync(absPath) ? absPath : null
+}
+
+// 用系统默认应用打开已缓存的邮件附件。
+async function openMailAttachment(input) {
+  const absPath = resolveMailAttachmentPath(input?.cachePath)
+  if (!absPath) {
+    throw new Error("附件文件不存在或已清理")
+  }
+  const errorMessage = await shell.openPath(absPath)
+  if (errorMessage) {
+    throw new Error(errorMessage)
+  }
+  return true
+}
+
+// 把已缓存的邮件附件另存到用户选择的位置。
+async function saveMailAttachmentAs(input) {
+  const absPath = resolveMailAttachmentPath(input?.cachePath)
+  if (!absPath) {
+    throw new Error("附件文件不存在或已清理")
+  }
+
+  const safeName = path.basename(String(input?.fileName || "attachment")).replace(/[\\/:*?"<>|]/g, "_")
+  const result = await dialog.showSaveDialog({
+    title: "保存附件",
+    defaultPath: path.join(app.getPath("downloads"), safeName),
   })
 
-  const sentFolder = db.listMailFolders(account.id).find((folder) => folder.role === "sent")
-  if (sentFolder) {
-    const saved = db.upsertMailMessage({
-      accountId: account.id,
-      folderId: sentFolder.id,
-      messageId: info.messageId,
-      subject: input.subject || "(无主题)",
-      from: [{ name: account.displayName || "", address: account.emailAddress }],
-      to: (input.to || []).map((address) => ({ name: "", address })),
-      cc: (input.cc || []).map((address) => ({ name: "", address })),
-      bcc: (input.bcc || []).map((address) => ({ name: "", address })),
-      sentAt: new Date().toISOString(),
-      receivedAt: new Date().toISOString(),
-      snippet: String(input.textBody || "").slice(0, 180),
-      flags: ["\\Seen"],
-      isRead: true,
-      syncStatus: "pending",
-      pendingAction: "append-sent",
-    })
-    db.saveMailBody({ messageId: saved.id, textBody: input.textBody || "", htmlBody: input.htmlBody || "" })
+  if (result.canceled || !result.filePath) {
+    return { saved: false }
   }
 
-  if (input.draftId) {
-    db.deleteMailDraft(input.draftId)
-  }
-  return { ok: true, messageId: info.messageId || null }
+  fs.copyFileSync(absPath, result.filePath)
+  return { saved: true, filePath: result.filePath }
 }
 
 module.exports = {
@@ -1031,6 +1192,7 @@ module.exports = {
   renameMailFolder,
   deleteMailFolder,
   syncMailAccount,
+  loadMailHistory,
   setNotificationClickHandler,
   updateMailMessageState,
   moveMailMessage,
@@ -1044,4 +1206,6 @@ module.exports = {
   startMailScheduler,
   stopMailScheduler,
   sendMail,
+  openMailAttachment,
+  saveMailAttachmentAs,
 }

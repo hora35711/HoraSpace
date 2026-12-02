@@ -162,12 +162,13 @@ export function useLinkHandler(props: LinkHandlerProps) {
   }, [editor])
 
   const openLink = useCallback(
-    (target: string = "_blank", features: string = "noopener,noreferrer") => {
+    (_target: string = "_blank", _features: string = "noopener,noreferrer") => {
       if (!url) return
 
       const safeUrl = sanitizeUrl(url, window.location.href)
       if (safeUrl !== "#") {
-        window.open(safeUrl, target, features)
+        // 外链走主进程校验后交给系统浏览器，禁止弹出裸窗口或导航主窗口。
+        void window.horaDB?.openExternalLink(safeUrl)
       }
     },
     [url]

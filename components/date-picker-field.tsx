@@ -3,6 +3,8 @@
 import * as React from "react"
 import { CalendarDays, X } from "lucide-react"
 
+import { formatDate } from "@/lib/format-date"
+
 import { Button } from "@/components/ui/button"
 import { Calendar } from "@/components/ui/calendar"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -17,6 +19,8 @@ type DatePickerFieldProps = {
 
 // 统一日期选择器：业务页面只需要传字符串日期，这里负责 Calendar 弹层和字符串互转。
 export function DatePickerField(props: DatePickerFieldProps) {
+  // 日期标签遵循用户偏好，选择后仍提交可排序的 YYYY-MM-DD。
+  const [open, setOpen] = React.useState(false)
   const selectedDate = React.useMemo(() => parseDateValue(props.value), [props.value])
 
   return (
@@ -24,7 +28,7 @@ export function DatePickerField(props: DatePickerFieldProps) {
       <label htmlFor={props.id} className="text-xs text-muted-foreground">
         {props.label}
       </label>
-      <Popover>
+      <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button
             id={props.id}
@@ -32,7 +36,7 @@ export function DatePickerField(props: DatePickerFieldProps) {
             variant="outline"
             className="h-9 w-full justify-between px-3 text-sm font-normal"
           >
-            <span className="truncate">{props.value || props.placeholder || "请选择日期"}</span>
+            <span className="truncate">{formatDate(props.value) || props.placeholder || "请选择日期"}</span>
             <CalendarDays className="size-4 text-muted-foreground" />
           </Button>
         </PopoverTrigger>
@@ -41,7 +45,7 @@ export function DatePickerField(props: DatePickerFieldProps) {
             <Calendar
               mode="single"
               selected={selectedDate}
-              onSelect={(date) => props.onChange(date ? formatDateValue(date) : "")}
+              onSelect={(date) => { props.onChange(date ? formatDateValue(date) : ""); setOpen(false) }}
               className="rounded-lg border"
             />
             <div className="flex justify-end">
@@ -49,7 +53,7 @@ export function DatePickerField(props: DatePickerFieldProps) {
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => props.onChange("")}
+                onClick={() => { props.onChange(""); setOpen(false) }}
                 disabled={!props.value}
               >
                 <X className="size-4" />

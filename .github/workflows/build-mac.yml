@@ -9,6 +9,11 @@ on:
 jobs:
   build-macos:
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      # 同时产出 x64 / arm64 两个 dmg，覆盖 Intel 与 Apple Silicon 两种 Mac。
+      matrix:
+        arch: [x64, arm64]
 
     steps:
       - name: Checkout repository
@@ -22,19 +27,31 @@ jobs:
 
       - name: Install root dependencies
         run: npm ci
+        env:
+          # 原生模块按目标架构重编译，避免 arm64 包打入 x64 的 better-sqlite3。
+          HORA_ELECTRON_ARCH: ${{ matrix.arch }}
 
       - name: Install Electron dependencies
         working-directory: electron
         run: npm ci
+        env:
+          HORA_ELECTRON_ARCH: ${{ matrix.arch }}
 
       - name: Build macOS installer
-        run: npm run dist:mac
+        run: npm run dist:mac -- --${{ matrix.arch }}
+        env:
+          # 配置 Developer ID 证书后自动签名；配置公证账号后自动公证并 staple。
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
           # 只上传用户需要安装的 dmg，避免把中间目录误当成安装包。
-          name: hora-macos
+          name: hora-macos-${{ matrix.arch }}
           path: |
             dist-electron/releases/HoraSpace-*.dmg
           if-no-files-found: error

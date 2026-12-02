@@ -69,11 +69,12 @@
     --border: oklch(0.922 0 0);
     --input: oklch(0.922 0 0);
     --ring: oklch(0.708 0 0);
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
+    /* 语义化多色板：浅色背景上需要足够深的饱和色才能区分。 */
+    --chart-1: oklch(0.55 0.18 250);
+    --chart-2: oklch(0.55 0.15 160);
+    --chart-3: oklch(0.62 0.16 80);
+    --chart-4: oklch(0.55 0.18 300);
+    --chart-5: oklch(0.55 0.18 15);
     --radius: 0.625rem;
     --sidebar: oklch(0.985 0 0);
     --sidebar-foreground: oklch(0.145 0 0);
@@ -104,11 +105,12 @@
     --border: oklch(1 0 0 / 10%);
     --input: oklch(1 0 0 / 15%);
     --ring: oklch(0.556 0 0);
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
+    /* 深色背景下用更亮的同色系，保证各系列可区分。 */
+    --chart-1: oklch(0.72 0.15 250);
+    --chart-2: oklch(0.72 0.15 160);
+    --chart-3: oklch(0.78 0.15 85);
+    --chart-4: oklch(0.72 0.16 300);
+    --chart-5: oklch(0.72 0.16 15);
     --sidebar: oklch(0.205 0 0);
     --sidebar-foreground: oklch(0.985 0 0);
     --sidebar-primary: oklch(0.488 0.243 264.376);
@@ -154,4 +156,103 @@
   100% {
     background-position: -200% 0;
   }
+}
+
+/* 深色模式下预览代码块使用 GitHub Dark 配色，覆盖 highlight.js 默认亮色主题的 token 颜色。 */
+.dark [data-markdown-preview] .hljs {
+  color: #c9d1d9;
+  background: transparent;
+}
+.dark [data-markdown-preview] .hljs-comment,
+.dark [data-markdown-preview] .hljs-quote {
+  color: #8b949e;
+}
+.dark [data-markdown-preview] .hljs-keyword,
+.dark [data-markdown-preview] .hljs-selector-tag,
+.dark [data-markdown-preview] .hljs-doctag,
+.dark [data-markdown-preview] .hljs-template-tag,
+.dark [data-markdown-preview] .hljs-deletion {
+  color: #ff7b72;
+}
+.dark [data-markdown-preview] .hljs-string,
+.dark [data-markdown-preview] .hljs-regexp,
+.dark [data-markdown-preview] .hljs-addition {
+  color: #a5d6ff;
+}
+.dark [data-markdown-preview] .hljs-number,
+.dark [data-markdown-preview] .hljs-literal,
+.dark [data-markdown-preview] .hljs-attr,
+.dark [data-markdown-preview] .hljs-attribute,
+.dark [data-markdown-preview] .hljs-variable,
+.dark [data-markdown-preview] .hljs-template-variable {
+  color: #79c0ff;
+}
+.dark [data-markdown-preview] .hljs-title,
+.dark [data-markdown-preview] .hljs-section,
+.dark [data-markdown-preview] .hljs-name,
+.dark [data-markdown-preview] .hljs-function .hljs-title {
+  color: #d2a8ff;
+}
+.dark [data-markdown-preview] .hljs-type,
+.dark [data-markdown-preview] .hljs-built_in,
+.dark [data-markdown-preview] .hljs-class .hljs-title,
+.dark [data-markdown-preview] .hljs-meta,
+.dark [data-markdown-preview] .hljs-symbol,
+.dark [data-markdown-preview] .hljs-bullet {
+  color: #ffa657;
+}
+.dark [data-markdown-preview] .hljs-emphasis {
+  font-style: italic;
+}
+.dark [data-markdown-preview] .hljs-strong {
+  font-weight: 600;
+}
+
+/* 根据主内容区宽度切换表格布局，侧栏展开的窄窗口也能得到摘要行。 */
+.hora-task-table,
+.hora-project-table {
+  container-type: inline-size;
+}
+
+@container (width < 760px) {
+  .hora-task-table-header,
+  .hora-task-table-row > :nth-child(n + 4):nth-child(-n + 7) {
+    display: none;
+  }
+
+  .hora-task-table-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .hora-task-table-row > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@container (width < 640px) {
+  .hora-project-table-header,
+  .hora-project-table-row > :nth-child(4),
+  .hora-project-table-row > :nth-child(5) {
+    display: none;
+  }
+
+  .hora-project-table-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: .5rem;
+  }
+
+  .hora-project-table-row > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+/* 长 URL 和单元格内容不应撑宽整篇笔记。 */
+[data-markdown-preview] {
+  overflow-wrap: anywhere;
+}
+
+[data-markdown-preview] table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
 }

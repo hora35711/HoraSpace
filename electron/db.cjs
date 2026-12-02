@@ -209,11 +209,38 @@ function getFileSuffixFromPath(filePath) {
   return getSupportedFileSuffix(fileName) || path.posix.extname(fileName) || ".md"
 }
 
-// 生成稳定节点 ID：同一路径保持稳定。
-function buildNodeId(prefix, relativePath) {
-  const seed = `${prefix}:${relativePath}`
-  const short = crypto.createHash("sha1").update(seed, "utf8").digest("hex").slice(0, 16)
-  return `${prefix}_${short}`
+// 生成节点 ID：与路径无关的随机 ID。
+// 重命名/移动只更新 file_path 字段、不再重建行，项目/任务关联与打开中的编辑器标签都不会失效。
+function buildNodeId() {
+  return `note_${crypto.randomBytes(8).toString("hex")}`
+}
+
+// 文件系统移动/重命名后，按前缀把受影响行的 file_path 就地更新（ID 保持不变）。
+function updatePathsAfterFsMove(oldRelativePath, newRelativePath) {
+  const db = getDb()
+  const affected = db.prepare(`
+    SELECT id, file_path AS filePath
+    FROM note_nodes
+    WHERE workspace_id = ? AND is_deleted = 0
+      AND (file_path = ? OR file_path LIKE ?)
+  `).all(WORKSPACE_ID, oldRelativePath, `${oldRelativePath}/%`)
+
+  const now = new Date().toISOString()
+  const updateStmt = db.prepare(`
+    UPDATE note_nodes
+    SET file_path = ?, updated_by = ?, updated_at = ?, meta_updated_at = COALESCE(meta_updated_at, ?)
+    WHERE id = ?
+  `)
+
+  const txn = db.transaction(() => {
+    for (const row of affected) {
+      const nextPath = row.filePath === oldRelativePath
+        ? newRelativePath
+        : `${newRelativePath}${row.filePath.slice(oldRelativePath.length)}`
+      updateStmt.run(nextPath, LOCAL_OWNER, now, now, row.id)
+    }
+  })
+  txn()
 }
 
 // 生成业务实体 ID：项目/需求/任务不依赖文件路径，使用随机种子避免毫秒冲突。
@@ -389,6 +416,7 @@ function rebuildRequirementsTable(db) {
   `)
 
   ensureColumn(db, "requirements_old", "color", "TEXT")
+  ensureColumn(db, "requirements_old", "started_at", "TEXT")
 
   db.exec(`
     CREATE TABLE requirements (
@@ -402,6 +430,7 @@ function rebuildRequirementsTable(db) {
         CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
       color TEXT,
       sort_order INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT,
       due_at TEXT,
       completed_at TEXT,
       is_deleted INTEGER NOT NULL DEFAULT 0,
@@ -414,7 +443,7 @@ function rebuildRequirementsTable(db) {
 
     INSERT INTO requirements (
       id, project_id, title, description, status, priority, color, sort_order,
-      due_at, completed_at, is_deleted, created_by, updated_by, created_at, updated_at
+      started_at, due_at, completed_at, is_deleted, created_by, updated_by, created_at, updated_at
     )
     SELECT
       id,
@@ -425,6 +454,7 @@ function rebuildRequirementsTable(db) {
       CASE WHEN priority IN ('low', 'normal', 'high', 'urgent') THEN priority ELSE 'normal' END,
       color,
       sort_order,
+      started_at,
       due_at,
       completed_at,
       is_deleted,
@@ -988,39 +1018,58 @@ function scanNotesTree() {
   return { folders, files }
 }
 
-// 确保首启默认文件：notes 为空时创建 welcome.md。
-function ensureDefaultWelcomeFile() {
-  const notesPath = getNotesPath()
-  fs.mkdirSync(notesPath, { recursive: true })
+// 单路径扫描：watcher 事件只把变化路径交给同步，避免每次保存都全量扫描+哈希整个 vault。
+function scanPathsIncremental(relativePaths) {
+  const folders = []
+  const files = []
+  const missingPaths = []
 
-  const hasAnyNote = fs.readdirSync(notesPath).some((name) => {
-    const lower = name.toLowerCase()
-    return isSupportedNoteFileName(lower)
-  })
-  if (hasAnyNote) {
-    return
+  for (const relativePath of relativePaths) {
+    const absPath = toVaultAbsolutePath(relativePath)
+    if (!fs.existsSync(absPath)) {
+      missingPaths.push(relativePath)
+      continue
+    }
+    const stat = fs.statSync(absPath)
+    if (stat.isDirectory()) {
+      folders.push({ relativePath, sortOrder: 0 })
+    } else {
+      files.push({ relativePath, sortOrder: 0 })
+    }
   }
 
-  const welcomePath = path.join(notesPath, "welcome.md")
-  const welcomeText = "# Welcome to Hora\n\n这是你的第一篇本地 Markdown 笔记。\n"
-  fs.writeFileSync(welcomePath, welcomeText, "utf8")
+  return { folders, files, missingPaths }
 }
 
-// 全量同步：文件系统 -> SQLite。
-function syncVaultToDatabase() {
+// 把 vault 绝对路径转回相对路径；不在 vault 内的返回 null。
+function toVaultRelativePath(absPath) {
+  const vaultRoot = path.resolve(getVaultPath())
+  const relative = path.relative(vaultRoot, String(absPath || ""))
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null
+  return relative.split(path.sep).join("/")
+}
+
+// 全量同步：文件系统 -> SQLite。传入 onlyRelativePaths 时只同步这些路径（增量模式）。
+function syncVaultToDatabase(onlyRelativePaths = null) {
   const db = getDb()
+  // 文件观察器只扫描恢复完成的目录，避免把中途暂存的笔记当作删除。
+  require("./sync-file-transaction.cjs").recoverFileTransactions(db, getVaultPath())
   const now = new Date().toISOString()
 
-  const { folders, files } = scanNotesTree()
+  const { folders, files, missingPaths } = onlyRelativePaths
+    ? scanPathsIncremental(onlyRelativePaths)
+    : { ...scanNotesTree(), missingPaths: [] }
   const alivePaths = new Set()
 
   const selectByPath = db.prepare(`
-    SELECT id, node_type AS nodeType
+    SELECT id, node_type AS nodeType, title, parent_id AS parentId, file_hash AS fileHash, file_size AS fileSize, sort_order AS sortOrder
     FROM note_nodes
     WHERE workspace_id = ? AND file_path = ?
     LIMIT 1
   `)
 
+  // 更新时间戳只在真正变化时发生：content 变化只动 content_updated_at，标题/路径/父目录变化只动 meta_updated_at。
+  // 之前每次同步都把全部行 updated_at 刷成当前时间，导致“最近更新”排序和看板统计失真。
   const upsertNode = db.prepare(`
     INSERT INTO note_nodes (
       id, workspace_id, parent_id, node_type, title, file_path, file_size, file_hash, sync_status,
@@ -1036,10 +1085,29 @@ function syncVaultToDatabase() {
       sort_order = excluded.sort_order,
       is_deleted = 0,
       updated_by = excluded.updated_by,
-      updated_at = excluded.updated_at,
-      content_updated_at = excluded.content_updated_at,
-      meta_updated_at = excluded.meta_updated_at
+      updated_at = CASE WHEN ? OR ? THEN excluded.updated_at ELSE note_nodes.updated_at END,
+      content_updated_at = CASE WHEN ? THEN excluded.content_updated_at ELSE note_nodes.content_updated_at END,
+      meta_updated_at = CASE WHEN ? THEN excluded.meta_updated_at ELSE note_nodes.meta_updated_at END
   `)
+
+  const runUpsert = (params, flags) => {
+    const { contentChanged, metaChanged } = flags
+    try {
+      upsertNode.run(
+        ...params,
+        contentChanged ? 1 : 0,
+        metaChanged ? 1 : 0,
+        contentChanged ? 1 : 0,
+        metaChanged ? 1 : 0,
+      )
+      return true
+    } catch (error) {
+      // 旧版本数据库可能仍保留 (workspace_id, parent_id, title) 唯一索引：
+      // 同名文件/文件夹冲突时跳过该行，绝不让单个节点拖垮整个同步和应用启动。
+      console.error(`[hora] 同步节点失败(已跳过): ${params[4]} (${params[5]})`, error?.message || error)
+      return false
+    }
+  }
 
   const txn = db.transaction(() => {
     // 目录先按深度排序：保证父目录一定在子目录前插入，避免 parent_id 外键失败。
@@ -1064,7 +1132,10 @@ function syncVaultToDatabase() {
         : null
 
       const title = path.posix.basename(folder.relativePath)
-      upsertNode.run(
+      const metaChanged = !existing
+        || existing.title !== title
+        || (existing.parentId ?? null) !== (parentId ?? null)
+      const inserted = runUpsert([
         folderId,
         WORKSPACE_ID,
         parentId,
@@ -1073,15 +1144,15 @@ function syncVaultToDatabase() {
         folder.relativePath,
         0,
         null,
-        folder.sortOrder,
+        existing?.sortOrder ?? folder.sortOrder,
         LOCAL_OWNER,
         LOCAL_OWNER,
         now,
         now,
         now,
         now,
-      )
-      alivePaths.add(folder.relativePath)
+      ], { contentChanged: false, metaChanged })
+      if (inserted) alivePaths.add(folder.relativePath)
     }
 
     // 文件节点同步：正文以 .md 为准，DB 存 metadata。
@@ -1100,7 +1171,11 @@ function syncVaultToDatabase() {
         : null
 
       const title = titleFromFileName(path.posix.basename(file.relativePath))
-      upsertNode.run(
+      const contentChanged = !existing || (existing.fileHash ?? null) !== hash
+      const metaChanged = !existing
+        || existing.title !== title
+        || (existing.parentId ?? null) !== (parentId ?? null)
+      const inserted = runUpsert([
         fileId,
         WORKSPACE_ID,
         parentId,
@@ -1109,18 +1184,37 @@ function syncVaultToDatabase() {
         file.relativePath,
         stat.size,
         hash,
-        file.sortOrder,
+        existing?.sortOrder ?? file.sortOrder,
         LOCAL_OWNER,
         LOCAL_OWNER,
         now,
         now,
         now,
         now,
-      )
-      alivePaths.add(file.relativePath)
+      ], { contentChanged, metaChanged })
+      if (inserted) alivePaths.add(file.relativePath)
     }
 
-    // 逻辑删除：DB 有但文件系统已不存在。
+    // 逻辑删除：增量模式只处理消失的路径（含其子树）；全量模式比对整个目录。
+    const markDeletedById = db.prepare(`
+      UPDATE note_nodes
+      SET is_deleted = 1, updated_by = ?, updated_at = ?, meta_updated_at = ?
+      WHERE id = ?
+    `)
+
+    if (onlyRelativePaths) {
+      const markDeletedByPath = db.prepare(`
+        UPDATE note_nodes
+        SET is_deleted = 1, updated_by = ?, updated_at = ?, meta_updated_at = ?
+        WHERE workspace_id = ? AND is_deleted = 0
+          AND (file_path = ? OR file_path LIKE ?)
+      `)
+      for (const missingPath of missingPaths) {
+        markDeletedByPath.run(LOCAL_OWNER, now, now, WORKSPACE_ID, missingPath, `${missingPath}/%`)
+      }
+      return
+    }
+
     const rows = db.prepare(`
       SELECT id, file_path AS filePath
       FROM note_nodes
@@ -1130,15 +1224,9 @@ function syncVaultToDatabase() {
         AND (file_path = 'notes' OR file_path LIKE 'notes/%')
     `).all(WORKSPACE_ID)
 
-    const markDeleted = db.prepare(`
-      UPDATE note_nodes
-      SET is_deleted = 1, updated_by = ?, updated_at = ?, meta_updated_at = ?
-      WHERE id = ?
-    `)
-
     for (const row of rows) {
       if (!alivePaths.has(row.filePath)) {
-        markDeleted.run(LOCAL_OWNER, now, now, row.id)
+        markDeletedById.run(LOCAL_OWNER, now, now, row.id)
       }
     }
   })
@@ -1146,40 +1234,97 @@ function syncVaultToDatabase() {
   txn()
 }
 
-// 初始化数据库：首启建库 + 默认文件 + 全量同步。
+// 统一设置连接级 pragma：WAL 提升并发写入并降低锁窗口，网络盘等不支持的环境自动回退。
+function applyDbPragmas(db) {
+  db.pragma("foreign_keys = ON")
+  const journalMode = db.pragma("journal_mode = WAL", { simple: true })
+  if (String(journalMode).toLowerCase() !== "wal") {
+    db.pragma("journal_mode = DELETE")
+  }
+  db.pragma("busy_timeout = 5000")
+}
+
+// 数据库结构版本：结构升级脚本都幂等，user_version 用于跳过已完成的昂贵重建。
+const EXPECTED_DB_USER_VERSION = 3
+
+// 初始化数据库：首启建空库，现有空间只执行结构升级和中断恢复。
 function initDatabase() {
   const dbPath = getDbPath()
   const sqlPath = resolveSqlPath()
 
-  const isFirstInit = !fs.existsSync(dbPath)
+  let isFirstInit = !fs.existsSync(dbPath)
   space.ensureSpaceLayout(getHoraDataPath())
   fs.mkdirSync(path.dirname(dbPath), { recursive: true })
   fs.mkdirSync(getVaultPath(), { recursive: true })
   fs.mkdirSync(getNotesPath(), { recursive: true })
   fs.mkdirSync(getMailCachePath(), { recursive: true })
 
-  const db = new Database(dbPath)
-  db.pragma("journal_mode = DELETE")
+  let db = new Database(dbPath)
+  applyDbPragmas(db)
 
-  if (isFirstInit || !hasCoreSchema(db)) {
-    const initSql = readInitSql(sqlPath)
-    db.exec(initSql)
+  // 损坏检测：hora.db 损坏时备份损坏文件并从 vault 重建索引。
+  // 笔记以 Markdown 文件为准可以完整恢复；项目/任务/邮件等数据库数据会丢失，日志中会给出备份路径。
+  const integrity = db.pragma("integrity_check", { simple: true })
+  if (String(integrity) !== "ok") {
+    db.close()
+    const corruptPath = `${dbPath}.corrupt-${Date.now()}`
+    fs.renameSync(dbPath, corruptPath)
+    console.error(`[hora] 数据库损坏，已备份到 ${corruptPath}，将从 vault 重建索引（项目/任务/邮件数据请从备份恢复）`)
+    isFirstInit = true
+    db = new Database(dbPath)
+    applyDbPragmas(db)
   }
 
-  ensureNoteSchema(db)
-  ensureProjectSchema(db)
-  ensurePluginSchema(db)
-  ensureMailSchema(db)
-  ensureDefaultWelcomeFile()
+  const userVersion = Number(db.pragma("user_version", { simple: true }) || 0)
+  const needsStructuralMigration = !isFirstInit && (
+    userVersion < EXPECTED_DB_USER_VERSION
+    || !hasCoreSchema(db)
+    || !tableSqlIncludes(db, "projects", "'paused'")
+    || !tableSqlIncludes(db, "requirements", "'doing'")
+  )
 
+  if (needsStructuralMigration) {
+    // 迁移前先做全量 checkpoint 再复制备份，保证备份文件包含最新数据。
+    try {
+      db.pragma("wal_checkpoint(TRUNCATE)")
+      const backupPath = `${dbPath}.bak-${Date.now()}`
+      fs.copyFileSync(dbPath, backupPath)
+      console.log(`[hora] 结构迁移前已备份数据库: ${path.basename(backupPath)}`)
+    } catch (error) {
+      console.error("[hora] 迁移前备份失败，继续执行迁移:", error)
+    }
+  }
+
+  // 结构迁移整体包事务：中途断电会整体回滚，不会留下“旧表已改名、新表未建完”的半迁移状态。
+  const migrate = db.transaction(() => {
+    if (isFirstInit || !hasCoreSchema(db)) {
+      db.exec(readInitSql(sqlPath))
+    }
+    ensureNoteSchema(db)
+    ensureProjectSchema(db)
+    // 保留 iPhone 上设置的需求开始日期，使旧工作区也能双向同步。
+    ensureColumn(db, "requirements", "started_at", "TEXT")
+    ensurePluginSchema(db)
+    ensureMailSchema(db)
+  })
+  migrate()
+  db.pragma(`user_version = ${EXPECTED_DB_USER_VERSION}`)
+
+  // 在重扫目录前恢复上次中断的写回，新空间保持为空以便直接配对。
+  try {
+    require("./sync-file-transaction.cjs").recoverFileTransactions(db, getVaultPath())
+  } catch (error) {
+    db.close()
+    throw error
+  }
   return db
 }
 
-// 懒加载 DB 实例：首次调用时触发同步。
+// 懒加载 DB 实例：首次调用时只做初始化。
+// 启动同步由 main.cjs 显式执行一次（避免 getDb 与调用方各跑一遍全量扫描）。
 function getDb() {
   if (dbInstance) return dbInstance
   dbInstance = initDatabase()
-  syncVaultToDatabase()
   syncPluginsFromFilesystem(dbInstance)
   return dbInstance
 }
@@ -1265,7 +1410,7 @@ function updateProject(input) {
     input.description ?? current.description,
     nextStatus,
     input.priority ?? current.priority,
-    input.color ?? current.color,
+    input.color === undefined ? current.color : input.color,
     input.startedAt ?? current.startedAt,
     input.dueAt ?? current.dueAt,
     nextStatus === "done" ? (current.completedAt || now) : null,
@@ -1323,6 +1468,7 @@ function listRequirementsByProject(projectId) {
       priority,
       color,
       sort_order AS sortOrder,
+      started_at AS startedAt,
       due_at AS dueAt,
       completed_at AS completedAt,
       updated_at AS updatedAt
@@ -1347,8 +1493,8 @@ function createRequirement(input) {
   const insertStmt = db.prepare(`
     INSERT INTO requirements (
       id, project_id, title, description, status, priority, color, sort_order,
-      due_at, completed_at, is_deleted, created_by, updated_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+      started_at, due_at, completed_at, is_deleted, created_by, updated_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
   `)
   const status = input.status || "todo"
   insertStmt.run(
@@ -1360,6 +1506,7 @@ function createRequirement(input) {
     input.priority || "normal",
     input.color || null,
     nextSort,
+    input.startedAt || null,
     input.dueAt || null,
     status === "done" ? now : null,
     LOCAL_OWNER,
@@ -1383,6 +1530,7 @@ function updateRequirement(input) {
       priority,
       color,
       sort_order AS sortOrder,
+      started_at AS startedAt,
       due_at AS dueAt,
       completed_at AS completedAt
     FROM requirements
@@ -1396,7 +1544,7 @@ function updateRequirement(input) {
   const stmt = db.prepare(`
     UPDATE requirements
     SET title = ?, description = ?, status = ?, priority = ?, color = ?,
-        due_at = ?, completed_at = ?, updated_by = ?, updated_at = ?
+        started_at = ?, due_at = ?, completed_at = ?, updated_by = ?, updated_at = ?
     WHERE id = ? AND is_deleted = 0
   `)
   stmt.run(
@@ -1404,8 +1552,9 @@ function updateRequirement(input) {
     input.description ?? current.description,
     nextStatus,
     input.priority ?? current.priority,
-    input.color ?? current.color,
-    input.dueAt ?? current.dueAt,
+    input.color === undefined ? current.color : input.color,
+    input.startedAt === undefined ? current.startedAt : input.startedAt,
+    input.dueAt === undefined ? current.dueAt : input.dueAt,
     nextStatus === "done" ? (current.completedAt || now) : null,
     LOCAL_OWNER,
     now,
@@ -1628,7 +1777,7 @@ function updateTask(input) {
     input.description ?? current.description,
     nextStatus,
     input.priority ?? current.priority,
-    input.color ?? current.color,
+    input.color === undefined ? current.color : input.color,
     nextCompleted,
     input.dueAt ?? current.dueAt,
     input.startedAt ?? current.startedAt,
@@ -1657,6 +1806,16 @@ function deleteTask(taskId) {
   db.prepare("UPDATE tasks SET is_deleted = 1, updated_by = ?, updated_at = ? WHERE id = ?")
     .run(LOCAL_OWNER, now, taskId)
   return true
+}
+
+// 撤销软删除，仅恢复依旧归属于有效项目的任务。
+function restoreTask(taskId) {
+  const result = getDb().prepare(`
+    UPDATE tasks SET is_deleted = 0, updated_by = ?, updated_at = ?
+    WHERE id = ? AND is_deleted = 1
+      AND EXISTS (SELECT 1 FROM projects WHERE projects.id = tasks.project_id AND projects.is_deleted = 0)
+  `).run(LOCAL_OWNER, new Date().toISOString(), taskId)
+  return result.changes === 1
 }
 
 // 对外：调整任务排序。
@@ -1880,6 +2039,99 @@ function selectLinkedNotes(sql, ...params) {
   return db.prepare(sql).all(...params)
 }
 
+// 对外：看板聚合查询——一次 IPC 返回所有项目的任务/需求/关联笔记，
+// 替代渲染层逐项目 3 次查询 + 逐笔记 getNote 的成百上千次 IPC。
+function getDashboardSnapshot(projectIds) {
+  const db = getDb()
+  const ids = Array.isArray(projectIds) ? projectIds.filter(Boolean) : []
+  const tasks = []
+  const requirements = []
+  const linkedNotesByProject = {}
+
+  if (ids.length === 0) {
+    return { tasks, requirements, linkedNotesByProject }
+  }
+
+  const placeholders = ids.map(() => "?").join(", ")
+
+  tasks.push(...db.prepare(`
+    SELECT
+      t.id,
+      t.project_id AS projectId,
+      t.requirement_id AS requirementId,
+      t.title,
+      t.description,
+      t.status,
+      t.priority,
+      t.color,
+      t.is_completed AS isCompleted,
+      t.sort_order AS sortOrder,
+      t.due_at AS dueAt,
+      t.started_at AS startedAt,
+      t.completed_at AS completedAt,
+      t.updated_at AS updatedAt,
+      p.title AS projectTitle,
+      r.title AS requirementTitle
+    FROM tasks t
+    JOIN projects p ON p.id = t.project_id AND p.is_deleted = 0
+    LEFT JOIN requirements r ON r.id = t.requirement_id AND r.is_deleted = 0
+    WHERE t.project_id IN (${placeholders}) AND t.is_deleted = 0
+    ORDER BY t.sort_order ASC, t.updated_at DESC
+  `).all(...ids))
+
+  requirements.push(...db.prepare(`
+    SELECT
+      id,
+      project_id AS projectId,
+      title,
+      description,
+      status,
+      priority,
+      color,
+      sort_order AS sortOrder,
+      due_at AS dueAt,
+      completed_at AS completedAt,
+      updated_at AS updatedAt
+    FROM requirements
+    WHERE project_id IN (${placeholders}) AND is_deleted = 0
+    ORDER BY sort_order ASC, updated_at DESC
+  `).all(...ids))
+
+  for (const projectId of ids) {
+    linkedNotesByProject[projectId] = selectLinkedNotes(`
+      SELECT DISTINCT
+        n.id,
+        n.title,
+        n.file_path AS filePath,
+        n.updated_at AS updatedAt
+      FROM note_nodes n
+      WHERE n.node_type = 'file'
+        AND n.is_deleted = 0
+        AND (
+          EXISTS (
+            SELECT 1 FROM note_project_links l
+            WHERE l.note_id = n.id AND l.project_id = ?
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM note_requirement_links l
+            JOIN requirements r ON r.id = l.requirement_id
+            WHERE l.note_id = n.id AND r.project_id = ? AND r.is_deleted = 0
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM note_task_links l
+            JOIN tasks t ON t.id = l.task_id
+            WHERE l.note_id = n.id AND t.project_id = ? AND t.is_deleted = 0
+          )
+        )
+      ORDER BY n.updated_at DESC
+    `, projectId, projectId, projectId)
+  }
+
+  return { tasks, requirements, linkedNotesByProject }
+}
+
 // 对外：查询项目关联笔记，包含项目/需求/任务三类关联。
 function listNotesByProject(projectId) {
   return selectLinkedNotes(`
@@ -1989,7 +2241,7 @@ function unlinkNoteFromTask(noteId, taskId) {
 function listNoteNodes() {
   const db = getDb()
   const stmt = db.prepare(`
-    SELECT id, parent_id AS parentId, node_type AS nodeType, title, sort_order AS sortOrder, file_path AS filePath
+    SELECT id, parent_id AS parentId, node_type AS nodeType, title, sort_order AS sortOrder, file_path AS filePath, updated_at AS updatedAt
     FROM note_nodes
     WHERE workspace_id = ? AND is_deleted = 0
       AND file_path IS NOT NULL
@@ -2003,12 +2255,21 @@ function listNoteNodes() {
 function getNoteById(noteId) {
   const db = getDb()
   const stmt = db.prepare(`
-    SELECT id, title, node_type AS nodeType, file_path AS filePath, updated_at AS updatedAt
+    SELECT id, title, node_type AS nodeType, file_path AS filePath, updated_at AS updatedAt, file_hash AS fileHash
     FROM note_nodes
     WHERE id = ? AND is_deleted = 0
     LIMIT 1
   `)
   return stmt.get(noteId) || null
+}
+
+// 严格 UTF-8 解码：GBK 等非 UTF-8 文件直接拒绝编辑，避免保存时把原字节替换成 U+FFFD 造成不可逆损坏。
+function decodeNoteTextContent(buffer) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+  } catch {
+    throw new Error("文件不是 UTF-8 编码，为避免损坏原文件已禁止编辑；请先用其它工具转换编码")
+  }
 }
 
 // 对外：读取可文本化的正文；PDF/Word/Excel 等二进制文件必须走系统默认应用。
@@ -2021,10 +2282,10 @@ function readNoteContent(noteId) {
 
   const targetPath = toVaultAbsolutePath(note.filePath)
   if (!fs.existsSync(targetPath)) {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-    fs.writeFileSync(targetPath, "", "utf8")
+    // 文件被外部删除/移动：报错并交给 watcher 重新同步，不再静默重建 0 字节文件掩盖删除事实。
+    throw new Error("文件已被外部删除或移动，请刷新目录后再试")
   }
-  return fs.readFileSync(targetPath, "utf8")
+  return decodeNoteTextContent(fs.readFileSync(targetPath))
 }
 
 // 对外：保存文本正文，只允许 Markdown/文本/绘图 JSON 容器走 UTF-8 写入。
@@ -2036,10 +2297,36 @@ function saveNoteContent(input) {
     throw new Error("该文件类型不支持在编辑器中直接保存")
   }
 
+  // 外部修改冲突检测：渲染层携带打开时的 file_hash，
+  // 与数据库当前值不一致说明文件被外部编辑器改过，保存会覆盖外部改动，先要求用户重新加载。
+  if (input.baseHash && note.fileHash && note.fileHash !== input.baseHash) {
+    throw new Error("文件已被外部修改，请重新打开后再编辑，避免覆盖外部改动")
+  }
+
   const now = new Date().toISOString()
   const targetPath = toVaultAbsolutePath(note.filePath)
   fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-  fs.writeFileSync(targetPath, input.content, "utf8")
+
+  // 原子写入：先写临时文件并 fsync，再 rename 覆盖目标。
+  // 磁盘满/断电/网络盘断开时，写入失败只会留下原文件，不会把已有笔记截断成半截内容。
+  const tempPath = `${targetPath}.hora-tmp-${process.pid}`
+  try {
+    fs.writeFileSync(tempPath, input.content, "utf8")
+    const fd = fs.openSync(tempPath, "r")
+    try {
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tempPath, targetPath)
+  } catch (error) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
+    } catch {
+      // 清理临时文件失败不影响原始错误上报。
+    }
+    throw error
+  }
 
   const stats = fs.statSync(targetPath)
   const hash = sha256(input.content)
@@ -2054,11 +2341,95 @@ function saveNoteContent(input) {
   return { id: note.id, filePath: note.filePath, fileSize: stats.size, fileHash: hash, updatedAt: now }
 }
 
+// 对外：保存编辑器上传的图片到空间 attachments 目录，返回可持久化的相对路径与显示 URL。
+// Markdown 中写入相对路径（Obsidian 兼容），编辑器与预览通过 hora-asset:// 协议解析显示。
+function saveNoteImage(input) {
+  const note = input.noteId ? getNoteById(input.noteId) : null
+  const attachmentsDir = toVaultAbsolutePath("attachments")
+  fs.mkdirSync(attachmentsDir, { recursive: true })
+
+  const rawName = String(input.fileName || "image.png")
+  const ext = path.extname(rawName).toLowerCase() || ".png"
+  const base = path.basename(rawName, path.extname(rawName)).replace(/[\\/:*?"<>|]/g, "_") || "image"
+  let finalName = `${base}${ext}`
+  let seq = 0
+  while (fs.existsSync(path.join(attachmentsDir, finalName))) {
+    seq += 1
+    finalName = `${base}-${seq}${ext}`
+  }
+
+  const buffer = Buffer.from(String(input.dataBase64 || ""), "base64")
+  if (buffer.length === 0) {
+    throw new Error("图片内容为空")
+  }
+
+  // 与笔记保存一致的原子写入，避免半截图片留在附件目录。
+  const targetPath = path.join(attachmentsDir, finalName)
+  const tempPath = `${targetPath}.hora-tmp-${process.pid}`
+  try {
+    fs.writeFileSync(tempPath, buffer)
+    const fd = fs.openSync(tempPath, "r")
+    try {
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tempPath, targetPath)
+  } catch (error) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
+    } catch {
+      // 清理临时文件失败不影响原始错误上报。
+    }
+    throw error
+  }
+
+  // 相对路径从笔记所在目录计算，保证笔记移动到任意层级后图片引用仍然有效。
+  let relativePath = `attachments/${finalName}`
+  if (note?.filePath) {
+    const noteDir = path.posix.dirname(note.filePath)
+    relativePath = path.posix.relative(noteDir, `attachments/${finalName}`)
+    if (!relativePath) relativePath = `attachments/${finalName}`
+  }
+
+  return {
+    fileName: finalName,
+    relativePath,
+    url: `hora-asset://vault/${relativePath.split("/").map(encodeURIComponent).join("/")}`,
+  }
+}
+
+// 把 hora-asset:// 请求中的 vault 相对路径解析为绝对路径；越界或不存在返回 null。
+function resolveVaultAssetPath(relativePath) {
+  const clean = path.normalize(String(relativePath || "")).replace(/^(\.\.[/\\])+/, "")
+  const abs = path.resolve(getVaultPath(), clean)
+  const vaultRoot = `${path.resolve(getVaultPath())}${path.sep}`
+  if (!abs.startsWith(vaultRoot)) return null
+  return fs.existsSync(abs) && fs.statSync(abs).isFile() ? abs : null
+}
+
 // 标准化标题：用于文件名/目录名生成。
 function normalizeNodeName(rawName) {
   const base = String(rawName || "").trim()
   if (!base) return "untitled"
   return base.replace(/[\\/:*?"<>|]/g, "_")
+}
+
+// 同父目录标题冲突检查：文件与文件夹共用同一标题命名空间（X.md 与文件夹 X 的 title 都是 “X”）。
+// 命中冲突时抛出友好错误，避免落盘后再被数据库唯一索引拒绝，导致同步失败甚至应用无法启动。
+function assertNoTitleConflict(parentId, title, excludeId = null) {
+  const db = getDb()
+  const row = db.prepare(`
+    SELECT id, node_type AS nodeType
+    FROM note_nodes
+    WHERE workspace_id = ? AND is_deleted = 0 AND parent_id IS ? AND title = ?
+      AND (? IS NULL OR id != ?)
+    LIMIT 1
+  `).get(WORKSPACE_ID, parentId, title, excludeId, excludeId)
+
+  if (row) {
+    throw new Error("同目录下已存在同名文件或文件夹，请换一个名称")
+  }
 }
 
 // 生成唯一相对路径：避免同目录重名冲突。
@@ -2108,6 +2479,9 @@ function createNoteNode(input) {
     parentRelativePath = parent.filePath
   }
 
+  // 文件 X.md 与文件夹 X 的标题都归一化为 “X”，先做同父目录冲突检查再落盘。
+  assertNoTitleConflict(parentId, title)
+
   const nextRelativePath = buildUniqueChildPath(parentRelativePath, title, nodeType === "file", fileExt)
   const nextAbsPath = toVaultAbsolutePath(nextRelativePath)
 
@@ -2118,7 +2492,36 @@ function createNoteNode(input) {
     fs.writeFileSync(nextAbsPath, "", "utf8")
   }
 
-  syncVaultToDatabase()
+  // 直接写库，不再触发全量扫描；watcher 的增量同步随后会确认同一行（幂等）。
+  const now = new Date().toISOString()
+  const { nextSort } = db.prepare(`
+    SELECT COALESCE(MAX(sort_order), -1) + 1 AS nextSort
+    FROM note_nodes
+    WHERE workspace_id = ? AND is_deleted = 0 AND parent_id IS ?
+  `).get(WORKSPACE_ID, parentId)
+
+  db.prepare(`
+    INSERT INTO note_nodes (
+      id, workspace_id, parent_id, node_type, title, file_path, file_size, file_hash, sync_status,
+      sort_order, is_deleted, created_by, updated_by, created_at, updated_at, content_updated_at, meta_updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, 0, ?, ?, ?, ?, ?, ?)
+  `).run(
+    buildNodeId(),
+    WORKSPACE_ID,
+    parentId,
+    nodeType,
+    title,
+    nextRelativePath,
+    nodeType === "file" ? 0 : 0,
+    nodeType === "file" ? sha256("") : null,
+    nextSort,
+    LOCAL_OWNER,
+    LOCAL_OWNER,
+    now,
+    now,
+    now,
+    now,
+  )
 
   const created = db.prepare(`
     SELECT id, parent_id AS parentId, node_type AS nodeType, title, file_path AS filePath
@@ -2144,6 +2547,10 @@ function renameNoteNode(input) {
     throw new Error("节点不存在")
   }
 
+  const nextTitle = normalizeNodeName(input.title || "untitled")
+  // 重命名后 title 与其它兄弟节点（文件或文件夹）冲突时直接拒绝，避免磁盘已改名而数据库同步失败。
+  assertNoTitleConflict(node.parentId, nextTitle, node.id)
+
   const oldAbsPath = toVaultAbsolutePath(node.filePath)
   const parentRelativePath = path.posix.dirname(node.filePath) === "notes"
     ? null
@@ -2151,7 +2558,7 @@ function renameNoteNode(input) {
   const oldExt = node.nodeType === "file" ? getFileSuffixFromPath(node.filePath || "") : ""
   const nextRelativePath = buildUniqueChildPath(
     parentRelativePath,
-    normalizeNodeName(input.title || "untitled"),
+    nextTitle,
     node.nodeType === "file",
     oldExt,
   )
@@ -2160,7 +2567,14 @@ function renameNoteNode(input) {
   fs.mkdirSync(path.dirname(nextAbsPath), { recursive: true })
   fs.renameSync(oldAbsPath, nextAbsPath)
 
-  syncVaultToDatabase()
+  // 就地更新路径与标题，保持节点 ID 稳定（项目/任务关联与打开中的标签不失效）。
+  updatePathsAfterFsMove(node.filePath, nextRelativePath)
+  const now = new Date().toISOString()
+  db.prepare(`
+    UPDATE note_nodes
+    SET title = ?, updated_by = ?, updated_at = ?, meta_updated_at = COALESCE(meta_updated_at, ?)
+    WHERE id = ?
+  `).run(titleFromFileName(path.posix.basename(nextRelativePath)), LOCAL_OWNER, now, now, node.id)
   return true
 }
 
@@ -2180,14 +2594,126 @@ function deleteNoteNode(input) {
 
   const targetAbsPath = toVaultAbsolutePath(node.filePath)
   if (fs.existsSync(targetAbsPath)) {
-    if (node.nodeType === "folder") {
-      fs.rmSync(targetAbsPath, { recursive: true, force: true })
-    } else {
-      fs.unlinkSync(targetAbsPath)
-    }
+    // 移入回收站而不是直接删除：误删可以恢复，也避免磁盘错误瞬间永久丢失文件。
+    const trashDir = getTrashPath()
+    fs.mkdirSync(trashDir, { recursive: true })
+    const trashName = `${Date.now()}-${path.posix.basename(node.filePath)}`
+    const trashPath = path.join(trashDir, trashName)
+    fs.renameSync(targetAbsPath, trashPath)
+    fs.writeFileSync(
+      `${trashPath}.meta.json`,
+      JSON.stringify({
+        originalPath: node.filePath,
+        nodeId: node.id,
+        nodeType: node.nodeType,
+        deletedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    )
   }
 
-  syncVaultToDatabase()
+  // 直接软删除节点及其子树，不再触发全量扫描。
+  const now = new Date().toISOString()
+  const txn = db.transaction(() => {
+    db.prepare(`
+      UPDATE note_nodes
+      SET is_deleted = 1, updated_by = ?, updated_at = ?, meta_updated_at = ?
+      WHERE id = ?
+    `).run(LOCAL_OWNER, now, now, node.id)
+    db.prepare(`
+      UPDATE note_nodes
+      SET is_deleted = 1, updated_by = ?, updated_at = ?, meta_updated_at = ?
+      WHERE workspace_id = ? AND is_deleted = 0 AND file_path LIKE ?
+    `).run(LOCAL_OWNER, now, now, WORKSPACE_ID, `${node.filePath}/%`)
+  })
+  txn()
+  return true
+}
+
+// 回收站目录：位于 vault 下，删除的笔记/文件夹移到这里等待恢复或永久清理。
+function getTrashPath() {
+  return path.join(getVaultPath(), ".hora-trash")
+}
+
+// 对外：列出回收站条目。
+function listTrashEntries() {
+  const trashDir = getTrashPath()
+  if (!fs.existsSync(trashDir)) return []
+
+  return fs.readdirSync(trashDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".meta.json"))
+    .map((metaEntry) => {
+      const itemName = path.basename(metaEntry.name.replace(/\.meta\.json$/, ""))
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(trashDir, metaEntry.name), "utf8"))
+        return {
+          itemName,
+          originalPath: String(meta.originalPath || ""),
+          nodeType: String(meta.nodeType || "file"),
+          deletedAt: String(meta.deletedAt || ""),
+          exists: fs.existsSync(path.join(trashDir, itemName)),
+        }
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
+}
+
+// 对外：从回收站恢复条目到原路径；原位置已有同名文件时拒绝，避免覆盖。
+function restoreTrashEntry(itemName) {
+  const trashDir = getTrashPath()
+  const safeName = path.basename(String(itemName || ""))
+  if (!safeName) throw new Error("回收站条目不存在")
+
+  const metaPath = path.join(trashDir, `${safeName}.meta.json`)
+  const itemPath = path.join(trashDir, safeName)
+  if (!fs.existsSync(metaPath) || !fs.existsSync(itemPath)) {
+    throw new Error("回收站条目不存在或已被清理")
+  }
+
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"))
+  const originalAbs = toVaultAbsolutePath(meta.originalPath)
+  if (fs.existsSync(originalAbs)) {
+    throw new Error("原位置已存在同名文件或文件夹，请先处理后重试")
+  }
+
+  fs.mkdirSync(path.dirname(originalAbs), { recursive: true })
+  fs.renameSync(itemPath, originalAbs)
+  fs.unlinkSync(metaPath)
+
+  const now = new Date().toISOString()
+  getDb().prepare(`
+    UPDATE note_nodes
+    SET is_deleted = 0, updated_by = ?, updated_at = ?, meta_updated_at = COALESCE(meta_updated_at, ?)
+    WHERE id = ? AND is_deleted = 1
+  `).run(LOCAL_OWNER, now, now, meta.nodeId)
+  return true
+}
+
+// 对外：清空回收站。
+function purgeAllTrash() {
+  const trashDir = getTrashPath()
+  if (fs.existsSync(trashDir)) {
+    fs.rmSync(trashDir, { recursive: true, force: true })
+  }
+  return true
+}
+
+// 对外：永久删除回收站条目。
+function permanentlyDeleteTrashEntry(itemName) {
+  const trashDir = getTrashPath()
+  const safeName = path.basename(String(itemName || ""))
+  if (!safeName) throw new Error("回收站条目不存在")
+
+  const metaPath = path.join(trashDir, `${safeName}.meta.json`)
+  const itemPath = path.join(trashDir, safeName)
+  if (fs.existsSync(itemPath)) {
+    fs.rmSync(itemPath, { recursive: true, force: true })
+  }
+  if (fs.existsSync(metaPath)) {
+    fs.unlinkSync(metaPath)
+  }
   return true
 }
 
@@ -2231,20 +2757,38 @@ function moveNoteNode(input) {
   // 文件移动时保留原始扩展名；目录移动时保留目录名。
   const fileExt = node.nodeType === "file" ? getFileSuffixFromPath(node.filePath || "") : ""
   const baseName = stripSupportedFileSuffix(path.posix.basename(node.filePath))
+  // 目标目录下已有同名文件或文件夹时直接拒绝，避免移动后数据库同步失败。
+  assertNoTitleConflict(targetParentId, baseName, node.id)
   const nextRelativePath = buildUniqueChildPath(targetParentPath, baseName, node.nodeType === "file", fileExt)
   const nextAbsPath = toVaultAbsolutePath(nextRelativePath)
 
   fs.mkdirSync(path.dirname(nextAbsPath), { recursive: true })
   fs.renameSync(oldAbsPath, nextAbsPath)
 
-  syncVaultToDatabase()
+  // 就地更新路径与父目录，保持节点 ID 稳定（项目/任务关联与打开中的标签不失效）。
+  updatePathsAfterFsMove(node.filePath, nextRelativePath)
+  const now = new Date().toISOString()
+  db.prepare(`
+    UPDATE note_nodes
+    SET parent_id = ?, updated_by = ?, updated_at = ?, meta_updated_at = COALESCE(meta_updated_at, ?)
+    WHERE id = ?
+  `).run(targetParentId, LOCAL_OWNER, now, now, node.id)
   return true
 }
 
 // 文件变更处理：将 chokidar 事件收敛到一次同步。
-function handleFsChanged(onNotesChanged) {
+function handleFsChanged(onNotesChanged, filePath = null) {
   try {
-    syncVaultToDatabase()
+    if (filePath) {
+      // 增量同步：只同步变化的那个文件/文件夹，避免每次保存都全量扫描整个 vault。
+      const relativePath = toVaultRelativePath(filePath)
+      if (relativePath && (relativePath === "notes" || relativePath.startsWith("notes/"))) {
+        syncVaultToDatabase([relativePath])
+      }
+    } else {
+      // 目录级事件（addDir/unlinkDir）影响整个子树，保持全量同步。
+      syncVaultToDatabase()
+    }
     if (onNotesChanged) onNotesChanged()
   } catch (error) {
     console.error("[hora] syncVaultToDatabase failed:", error)
@@ -2272,21 +2816,21 @@ function startNotesWatcher(onNotesChanged) {
   notesWatcher.on("add", (filePath) => {
     const lower = filePath.toLowerCase()
     if (!isSupportedNoteFileName(lower)) return
-    handleFsChanged(onNotesChanged)
+    handleFsChanged(onNotesChanged, filePath)
   })
 
   // unlink：删除受支持文件。
   notesWatcher.on("unlink", (filePath) => {
     const lower = filePath.toLowerCase()
     if (!isSupportedNoteFileName(lower)) return
-    handleFsChanged(onNotesChanged)
+    handleFsChanged(onNotesChanged, filePath)
   })
 
   // change：文件内容变化。
   notesWatcher.on("change", (filePath) => {
     const lower = filePath.toLowerCase()
     if (!isSupportedNoteFileName(lower)) return
-    handleFsChanged(onNotesChanged)
+    handleFsChanged(onNotesChanged, filePath)
   })
 
   // addDir：新增文件夹。
@@ -2842,10 +3386,18 @@ function getMailFolderMaxUid(folderId) {
   return Number(row?.maxUid || 0)
 }
 
+// 用一条查询建立缓存 UID 集合，搜索和历史加载只收取缺少的邮件。
+function getMailFolderCachedUids(folderId) {
+  const rows = getDb().prepare(`
+    SELECT message_uid AS uid FROM mail_messages WHERE folder_id = ? AND message_uid IS NOT NULL
+  `).all(folderId)
+  return new Set(rows.map(({ uid }) => Number(uid)))
+}
+
 // 对外：通过文件夹和 UID 找到本地邮件，用于同步远端 flags。
 function findMailMessageByUid(folderId, messageUid) {
   const row = getDb().prepare(`
-    SELECT id
+    SELECT id, pending_action AS pendingAction
     FROM mail_messages
     WHERE folder_id = ? AND message_uid = ?
     LIMIT 1
@@ -2899,7 +3451,7 @@ function updateMailMessageFlags(messageId, flags) {
 
   getDb().prepare(`
     UPDATE mail_messages
-    SET flags_json = ?, is_read = ?, is_starred = ?, sync_status = 'synced', pending_action = NULL, updated_at = ?
+    SET flags_json = ?, is_read = ?, is_starred = ?, updated_at = ?
     WHERE id = ?
   `).run(stringifyArray(flagList), isRead ? 1 : 0, isStarred ? 1 : 0, new Date().toISOString(), messageId)
   refreshMailFolderCounts(current.folderId)
@@ -2925,7 +3477,8 @@ function updateMailMessageSyncResult(messageId, input = {}) {
 }
 
 // 对外：写入或更新一封远端邮件的索引信息。
-function upsertMailMessage(input) {
+// options.skipCountRefresh：批量同步时跳过逐封文件夹 COUNT(*)，整批结束后由调用方统一刷新一次。
+function upsertMailMessage(input, options = {}) {
   const db = getDb()
   const now = new Date().toISOString()
   // 服务器 MOVE 后本地邮件仍保留原 ID；目标文件夹同步时先按新 UID 复用记录，再用 message_id 兜底去重。
@@ -2968,15 +3521,21 @@ function upsertMailMessage(input) {
       received_at = excluded.received_at,
       snippet = excluded.snippet,
       flags_json = excluded.flags_json,
-      is_read = excluded.is_read,
-      is_starred = excluded.is_starred,
+      is_read = CASE WHEN mail_messages.pending_action = 'update-flags' THEN mail_messages.is_read ELSE excluded.is_read END,
+      is_starred = CASE WHEN mail_messages.pending_action = 'update-flags' THEN mail_messages.is_starred ELSE excluded.is_starred END,
       has_attachments = excluded.has_attachments,
       size = excluded.size,
       body_cache_path = COALESCE(excluded.body_cache_path, mail_messages.body_cache_path),
       raw_cache_path = COALESCE(excluded.raw_cache_path, mail_messages.raw_cache_path),
-      pending_action = excluded.pending_action,
-      sync_status = excluded.sync_status,
-      last_error = excluded.last_error,
+      pending_action = CASE WHEN mail_messages.pending_action IS NOT NULL AND
+        (mail_messages.pending_action <> 'append-sent' OR excluded.message_uid IS NULL)
+        THEN mail_messages.pending_action ELSE excluded.pending_action END,
+      sync_status = CASE WHEN mail_messages.pending_action IS NOT NULL AND
+        (mail_messages.pending_action <> 'append-sent' OR excluded.message_uid IS NULL)
+        THEN mail_messages.sync_status ELSE excluded.sync_status END,
+      last_error = CASE WHEN mail_messages.pending_action IS NOT NULL AND
+        (mail_messages.pending_action <> 'append-sent' OR excluded.message_uid IS NULL)
+        THEN mail_messages.last_error ELSE excluded.last_error END,
       updated_at = excluded.updated_at
   `).run(
     id,
@@ -3007,7 +3566,9 @@ function upsertMailMessage(input) {
     now,
   )
 
-  refreshMailFolderCounts(input.folderId)
+  if (!options.skipCountRefresh) {
+    refreshMailFolderCounts(input.folderId)
+  }
   return getMailMessage(id)
 }
 
@@ -3062,6 +3623,8 @@ function listMailMessages(input) {
   const db = getDb()
   const limit = Math.max(1, Math.min(Number(input?.limit || 50), 200))
   const offset = Math.max(0, Number(input?.offset || 0))
+  // 搜索整个文件夹的本地缓存，匹配主题、地址及正文摘要。
+  const query = String(input?.search || "").trim().toLowerCase()
   const rows = db.prepare(`
     SELECT
       id,
@@ -3103,9 +3666,12 @@ function listMailMessages(input) {
       ) AS remindAt
     FROM mail_messages
     WHERE folder_id = ?
-    ORDER BY received_at DESC, updated_at DESC
+      AND (? = '' OR instr(lower(coalesce(subject, '') || ' ' || coalesce(from_json, '') ||
+        ' ' || coalesce(to_json, '') || ' ' || coalesce(snippet, '') || ' ' ||
+        coalesce((SELECT coalesce(text_body, html_body) FROM mail_bodies WHERE mail_bodies.message_id = mail_messages.id), '')), ?) > 0)
+    ORDER BY received_at DESC, id DESC
     LIMIT ? OFFSET ?
-  `).all(input.folderId, limit, offset)
+  `).all(input.folderId, query, query, limit, offset)
   return rows.map((row) => hydrateMailMessage(row))
 }
 
@@ -3309,7 +3875,10 @@ function updateMailMessageState(input) {
   const now = new Date().toISOString()
   db.prepare(`
     UPDATE mail_messages
-    SET is_read = ?, is_starred = ?, pending_action = ?, sync_status = 'pending', updated_at = ?
+    SET is_read = ?, is_starred = ?,
+      pending_action = COALESCE(pending_action, ?),
+      sync_status = CASE WHEN pending_action IS NULL THEN 'pending' ELSE sync_status END,
+      updated_at = ?
     WHERE id = ?
   `).run(
     typeof input.isRead === "boolean" ? (input.isRead ? 1 : 0) : (current.isRead ? 1 : 0),
@@ -3336,7 +3905,8 @@ function markMailFolderRead(folderId) {
     for (const row of messageRows) {
       db.prepare(`
         UPDATE mail_messages
-        SET is_read = 1, pending_action = 'update-flags', sync_status = 'pending', updated_at = ?
+        SET is_read = 1, pending_action = COALESCE(pending_action, 'update-flags'),
+          sync_status = CASE WHEN pending_action IS NULL THEN 'pending' ELSE sync_status END, updated_at = ?
         WHERE id = ?
       `).run(now, row.id)
     }
@@ -3777,7 +4347,34 @@ function updateMailSyncState(input) {
   return true
 }
 
+// 同步适配仅在 Electron 主进程使用，渲染器不能直接访问数据库句柄。
+function syncNotesAdapter() {
+  const { diskPath } = require("./sync-notes.cjs")
+  return {
+    listNoteNodes,
+    getVaultPath,
+    readNoteContent(id) {
+      const note = getNoteById(id)
+      if (!note?.filePath) throw new Error("同步笔记不存在")
+      diskPath(getVaultPath(), note.filePath)
+      return readNoteContent(id)
+    },
+  }
+}
+
+function getWorkspaceSyncRecords(base = []) {
+  const db = getDb()
+  require("./sync-file-transaction.cjs").recoverFileTransactions(db, getVaultPath())
+  return require("./sync-workspace.cjs").snapshot(db, syncNotesAdapter(), base).records
+}
+
+function applyWorkspaceSyncRecords(base, expected, merged) {
+  return require("./sync-workspace.cjs").applyWorkspaceRecords(getDb(), syncNotesAdapter(), base, expected, merged)
+}
+
 module.exports = {
+  getWorkspaceSyncRecords,
+  applyWorkspaceSyncRecords,
   getHoraDataPath,
   getVaultPath,
   getNotesPath,
@@ -3802,6 +4399,7 @@ module.exports = {
   updateTask,
   updateTaskStatus,
   deleteTask,
+  restoreTask,
   reorderTasks,
   listPlugins,
   getPluginByKey,
@@ -3824,6 +4422,7 @@ module.exports = {
   listMailTree,
   getMailFolder,
   getMailFolderMaxUid,
+  getMailFolderCachedUids,
   findMailMessageByUid,
   updateMailMessageFlags,
   updateMailMessageSyncResult,
@@ -3868,6 +4467,13 @@ module.exports = {
   getNoteById,
   readNoteContent,
   saveNoteContent,
+  saveNoteImage,
+  resolveVaultAssetPath,
+  getDashboardSnapshot,
+  listTrashEntries,
+  restoreTrashEntry,
+  permanentlyDeleteTrashEntry,
+  purgeAllTrash,
   createNoteNode,
   renameNoteNode,
   deleteNoteNode,

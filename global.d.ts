@@ -23,6 +23,7 @@ type RequirementRecord = {
   priority: "low" | "normal" | "high" | "urgent"
   color: string | null
   sortOrder: number
+  startedAt: string | null
   dueAt: string | null
   completedAt: string | null
   updatedAt: string
@@ -54,6 +55,7 @@ type NoteNodeRow = {
   title: string
   sortOrder: number
   filePath: string | null
+  updatedAt?: string | null
 }
 
 type NoteRecord = {
@@ -330,7 +332,30 @@ type MailAccountInput = {
   syncIntervalMinutes?: number
 }
 
+// 仅将 UI 所需的同步状态公开给渲染进程。
+type GitSyncRecord = { id: string; kind: string; deleted: boolean; fields: Record<string, string> }
+type GitSyncConflict = { id: string; fields: string[]; base: GitSyncRecord | null; local: GitSyncRecord | null; remote: GitSyncRecord | null }
+type GitSyncChoice = { conflict: GitSyncConflict; side: "local" | "remote" }
+
+type GitSyncStatus = {
+  state: "idle" | "ready" | "syncing" | "synced" | "conflict" | "error"
+  repository: string | null
+  branch: string | null
+  conflicts: GitSyncConflict[]
+  lastSynced: string | null
+  message: string
+}
+
 type HoraDBBridge = {
+  notifyGitSyncOnline: () => Promise<void>
+  gitSyncStatus: () => Promise<GitSyncStatus>
+  configureGitSync: (input: { url: string; token: string; recoveryKey: string; allowMerge: boolean }) => Promise<{ status: GitSyncStatus; recoveryKey: string }>
+  updateGitSyncToken: (token: string) => Promise<GitSyncStatus>
+  revealGitSyncRecoveryKey: () => Promise<string>
+  runGitSync: (choices?: GitSyncChoice[]) => Promise<GitSyncStatus>
+  disconnectGitSync: () => Promise<GitSyncStatus>
+  onGitSyncStatus: (callback: (status: GitSyncStatus) => void) => () => void
+  onGitSyncApplied: (callback: () => void) => () => void
   listProjects: () => Promise<ProjectRecord[]>
   createProject: (input: Partial<ProjectRecord> & { title: string }) => Promise<ProjectRecord | null>
   getProject: (projectId: string) => Promise<ProjectRecord | null>
@@ -345,6 +370,7 @@ type HoraDBBridge = {
     status?: RequirementRecord["status"]
     priority?: RequirementRecord["priority"]
     color?: string | null
+    startedAt?: string | null
     dueAt?: string | null
   }) => Promise<RequirementRecord | null>
   updateRequirement: (input: Partial<RequirementRecord> & { id: string }) => Promise<RequirementRecord | null>
@@ -377,6 +403,7 @@ type HoraDBBridge = {
   updateTask: (input: Omit<Partial<TaskRecord>, "isCompleted"> & { id: string; isCompleted?: boolean | 0 | 1 }) => Promise<TaskRecord | null>
   updateTaskStatus: (input: { id: string; status?: TaskRecord["status"]; done?: boolean }) => Promise<TaskRecord | null>
   deleteTask: (taskId: string) => Promise<boolean>
+  restoreTask: (taskId: string) => Promise<boolean>
   reorderTasks: (input: { projectId: string; items: { id: string; sortOrder: number }[] }) => Promise<boolean>
   listNotesByProject: (projectId: string) => Promise<LinkedNoteRecord[]>
   listNotesByRequirement: (requirementId: string) => Promise<LinkedNoteRecord[]>
@@ -388,15 +415,25 @@ type HoraDBBridge = {
   linkNoteToTask: (noteId: string, taskId: string) => Promise<boolean>
   unlinkNoteFromTask: (noteId: string, taskId: string) => Promise<boolean>
   listNoteNodes: () => Promise<NoteNodeRow[]>
+  getDashboardSnapshot: (projectIds: string[]) => Promise<{
+    tasks: TaskRecord[]
+    requirements: RequirementRecord[]
+    linkedNotesByProject: Record<string, LinkedNoteRecord[]>
+  }>
   getNote: (noteId: string) => Promise<NoteRecord | null>
   readNoteContent: (noteId: string) => Promise<string>
-  saveNoteContent: (input: { noteId: string; content: string }) => Promise<{
+  saveNoteContent: (input: { noteId: string; content: string; baseHash?: string | null }) => Promise<{
     id: string
     filePath: string
     fileSize: number
     fileHash: string
     updatedAt: string
   }>
+  saveNoteImage: (input: { noteId?: string | null; fileName: string; dataBase64: string }) => Promise<{
+    fileName: string
+    relativePath: string
+    url: string
+  } | null>
   createNoteNode: (input: {
     parentId?: string | null
     nodeType: "folder" | "file"
@@ -406,11 +443,26 @@ type HoraDBBridge = {
   }) => Promise<NoteNodeRow | null>
   renameNoteNode: (input: { id: string; title: string }) => Promise<boolean>
   deleteNoteNode: (input: { id: string }) => Promise<boolean>
+  listTrashEntries: () => Promise<{
+    itemName: string
+    originalPath: string
+    nodeType: string
+    deletedAt: string
+    exists: boolean
+  }[]>
+  restoreTrashEntry: (itemName: string) => Promise<boolean>
+  purgeTrashEntry: (itemName: string) => Promise<boolean>
+  purgeAllTrash: () => Promise<boolean>
   moveNoteNode: (input: { id: string; parentId?: string | null }) => Promise<boolean>
   // 在系统 Finder 中定位指定笔记文件或目录。
   showNoteInFinder: (noteId: string) => Promise<boolean>
   // 使用系统默认应用打开指定笔记区文件。
   openNoteWithDefaultApp: (noteId: string) => Promise<boolean>
+  // 受控外链打开：主进程校验协议后交给系统默认浏览器。
+  openExternalLink: (url: string) => Promise<boolean>
+  // 关窗保存握手：主进程请求落盘时回调，保存完成后调用 notifyCloseFlushed 放行关闭。
+  onBeforeClose: (callback: (requestId: string) => void) => (() => void) | undefined
+  notifyCloseFlushed: (result: { requestId: string; ok: boolean }) => void
   onNotesChanged: (callback: () => void) => (() => void) | undefined
   listPlugins: () => Promise<PluginRecord[]>
   getPlugin: (pluginKey: string) => Promise<PluginRecord | null>
@@ -437,7 +489,8 @@ type HoraDBBridge = {
   createMailFolder: (input: { accountId: string; name: string }) => Promise<MailFolderRecord | null>
   renameMailFolder: (input: { folderId: string; name: string }) => Promise<MailFolderRecord | null>
   deleteMailFolder: (input: { folderId: string }) => Promise<{ ok: boolean; inboxFolderId: string }>
-  listMailMessages: (input: { folderId: string; limit?: number; offset?: number }) => Promise<MailMessageRecord[]>
+  listMailMessages: (input: { folderId: string; limit?: number; offset?: number; search?: string }) => Promise<MailMessageRecord[]>
+  loadMailHistory: (input: { folderId: string; search?: string }) => Promise<number>
   listMailReminderMessages: () => Promise<MailMessageRecord[]>
   getMailMessage: (messageId: string) => Promise<MailMessageDetail | null>
   updateMailMessageState: (input: {
@@ -495,7 +548,9 @@ type HoraDBBridge = {
     textBody?: string
     htmlBody?: string
     attachments?: unknown[]
-  }) => Promise<{ ok: boolean; messageId: string | null }>
+  }) => Promise<{ ok: boolean; messageId: string | null; warning?: string | null }>
+  openMailAttachment: (input: { cachePath?: string | null }) => Promise<boolean>
+  saveMailAttachmentAs: (input: { cachePath?: string | null; fileName?: string }) => Promise<{ saved: boolean; filePath?: string }>
   getSpaceBootstrapState: () => Promise<{
     currentSpace: SpaceRecord | null
     spaces: SpaceRecord[]

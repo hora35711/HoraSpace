@@ -3,15 +3,14 @@ import process from "node:process"
 import path from "node:path"
 import fs from "node:fs"
 import http from "node:http"
+import net from "node:net"
 
 // Electron 开发启动器：先准备 Electron 依赖，再统一管理两个子进程，避免 Windows / macOS shell 语法差异。
 const rootDir = process.cwd()
 const electronDir = path.join(rootDir, "electron")
 const bootstrapScript = path.join(rootDir, "scripts", "bootstrap-electron.mjs")
-const electronRendererUrl = process.env.ELECTRON_RENDERER_URL ?? "http://localhost:3000"
+const explicitRendererUrl = process.env.ELECTRON_RENDERER_URL
 const npmExecPath = process.env.npm_execpath
-const rendererUrl = new URL(electronRendererUrl)
-const rendererPort = rendererUrl.port || (rendererUrl.protocol === "https:" ? "443" : "80")
 const nextDevLockPath = path.join(rootDir, ".next", "dev", "lock")
 let nextProcess = null
 let electronProcess = null
@@ -121,7 +120,23 @@ function removeStaleNextDevLock() {
   }
 }
 
-const shouldReuseRenderer = await isRendererAvailable(electronRendererUrl)
+// 默认启动当前项目自己的渲染服务，避免误用已安装 Hora 的旧页面。
+function reserveDevelopmentPort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer()
+    probe.once("error", reject)
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address()
+      probe.close((error) => error ? reject(error) : resolve(port))
+    })
+  })
+}
+
+const electronRendererUrl = explicitRendererUrl ?? `http://127.0.0.1:${await reserveDevelopmentPort()}`
+const rendererUrl = new URL(electronRendererUrl)
+const rendererPort = rendererUrl.port || (rendererUrl.protocol === "https:" ? "443" : "80")
+// 只有用户明确指定地址时，才允许复用正在运行的渲染服务。
+const shouldReuseRenderer = Boolean(explicitRendererUrl) && await isRendererAvailable(electronRendererUrl)
 
 if (shouldReuseRenderer) {
   console.log(`[hora] 复用已有 Next 开发服务：${electronRendererUrl}`)

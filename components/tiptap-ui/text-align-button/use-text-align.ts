@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react"
 import type { ChainedCommands } from "@tiptap/react"
 import { type Editor } from "@tiptap/react"
+// 该 hook 仅为对齐按钮服务；侧边导入以保证 TextAlign 的命令类型增强在整个程序中生效。
+import "@tiptap/extension-text-align"
 
 // --- Hooks ---
 import { useTiptapEditor } from "@/hooks/use-tiptap-editor"

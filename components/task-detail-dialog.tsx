@@ -2,6 +2,7 @@
 
 // 任务只读详情弹窗：统一给 project / tasks / dashboard 使用，避免每个页面重复拼详情卡片。
 
+import { formatDateTime } from "@/lib/format-date"
 import type { TaskRecord } from "@/lib/hora-db"
 
 import { Badge } from "@/components/ui/badge"
@@ -58,7 +59,7 @@ export function TaskDetailDialog(props: TaskDetailDialogProps) {
               <DetailItem label="开始日期" value={task.startedAt || "未设置"} />
               <DetailItem label="计划结束" value={task.dueAt || "未设置"} />
               <DetailItem label="最终结束" value={task.completedAt || "未设置"} />
-              <DetailItem label="更新时间" value={task.updatedAt?.slice(0, 19).replace("T", " ") || "未知"} />
+              <DetailItem label="更新时间" value={formatDateTime(task.updatedAt) || "未知"} />
             </div>
 
             <div className="flex flex-wrap gap-2">

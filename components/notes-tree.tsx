@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import { ChevronRight } from "lucide-react"
-import { useRouter } from "next/navigation"
+import { usePathname, useRouter } from "next/navigation"
 import {
   Collapsible,
   CollapsibleContent,
@@ -47,9 +47,11 @@ type NoteActionState =
 export function NotesTree({
   item,
   folderTargets,
+  revealMatches = false,
 }: {
   item: NoteTreeNode
   folderTargets: NoteTreeNode[]
+  revealMatches?: boolean
 }) {
   const router = useRouter()
   // 统一弹层状态：避免使用 prompt/confirm（部分桌面容器不支持）。
@@ -60,8 +62,22 @@ export function NotesTree({
   const [moveTargetId, setMoveTargetId] = React.useState("")
   // 执行态：防止重复提交。
   const [submitting, setSubmitting] = React.useState(false)
+  // 提交错误：同名冲突、磁盘占用等失败在弹窗内展示，而不是静默关闭。
+  const [actionError, setActionError] = React.useState<string | null>(null)
   // 文件与目录节点都必须经过同一 Hook 顺序；文件节点不会读取该展开状态。
   const [open, setOpen] = React.useState(false)
+  const pathname = usePathname()
+  const active = pathname === `/notes/${item.id}`
+  // 当前笔记从外部入口打开时，自动展开它所在的目录。
+  const containsActive = React.useMemo(() => {
+    function hasActive(nodes: NoteTreeNode[]): boolean {
+      return nodes.some((node) => pathname === `/notes/${node.id}` || hasActive(node.children || []))
+    }
+    return hasActive(item.children || [])
+  }, [item.children, pathname])
+  React.useEffect(() => {
+    if (containsActive) setOpen(true)
+  }, [containsActive, pathname])
 
   // 打开“新建文件”弹层。
   const openCreateFile = (parentId: string) => {
@@ -103,6 +119,7 @@ export function NotesTree({
     setAction(null)
     setTitleInput("")
     setMoveTargetId("")
+    setActionError(null)
   }
 
   // 判断候选目录是否是当前节点自身或子目录。
@@ -125,6 +142,7 @@ export function NotesTree({
   const handleSubmitAction = async () => {
     if (!action || submitting) return
     setSubmitting(true)
+    setActionError(null)
     try {
       if (action.kind === "create-file") {
         const nextTitle = titleInput.trim()
@@ -165,6 +183,9 @@ export function NotesTree({
         await window.horaDB?.deleteNoteNode({ id: action.id })
       }
       closeDialog()
+    } catch (error) {
+      // 弹窗保持打开并在内部展示错误，用户输入不丢失。
+      setActionError(error instanceof Error ? error.message : "操作失败，请重试")
     } finally {
       setSubmitting(false)
     }
@@ -174,18 +195,26 @@ export function NotesTree({
   if (item.nodeType === "file") {
     return (
       <>
-        <SidebarMenuItem>
+        <SidebarMenuItem className="[content-visibility:auto] [contain-intrinsic-size:auto_2rem]">
           <ContextMenu>
             <ContextMenuTrigger asChild>
               <div>
                 <SidebarMenuButton
+                  isActive={active}
+                  aria-current={active ? "page" : undefined}
+                  tooltip={item.title}
                   className="h-8 gap-2 px-2 text-[12px]"
                   onClick={async () => {
                     // 先等编辑页把当前文件自动保存完，再切到新文件。
                     const bridge = window as Window & {
                       horaNotesBeforeNavigate?: () => Promise<void>
                     }
-                    await bridge.horaNotesBeforeNavigate?.()
+                    try {
+                      await bridge.horaNotesBeforeNavigate?.()
+                    } catch {
+                      // 保存失败：中止切换，错误提示由编辑页展示。
+                      return
+                    }
                     // 明确标记本次为用户打开动作，不能被“关闭全部标签”的旧路由状态拦截。
                     clearClosedNoteRoute()
                     // 追加 open 参数，保证同一文件重复点击也会触发打开动作。
@@ -217,6 +246,7 @@ export function NotesTree({
 
         <NoteActionDialog
           action={action}
+          error={actionError}
           titleInput={titleInput}
           submitting={submitting}
           onTitleInputChange={setTitleInput}
@@ -232,8 +262,9 @@ export function NotesTree({
   }
 
   return (
-    <SidebarMenuItem>
-      <Collapsible className="group/collapsible" open={open} onOpenChange={setOpen}>
+    // content-visibility 让大量离屏节点跳过渲染，大目录下保持侧栏流畅。
+    <SidebarMenuItem className="[content-visibility:auto] [contain-intrinsic-size:auto_2rem]">
+      <Collapsible className="group/collapsible" open={open || revealMatches} onOpenChange={setOpen}>
         <ContextMenu>
           <ContextMenuTrigger asChild>
             <div>
@@ -263,7 +294,7 @@ export function NotesTree({
         <CollapsibleContent>
           <SidebarMenuSub>
             {item.children.map((subItem) => (
-              <NotesTree key={subItem.id} item={subItem} folderTargets={folderTargets} />
+              <NotesTree key={subItem.id} item={subItem} folderTargets={folderTargets} revealMatches={revealMatches} />
             ))}
           </SidebarMenuSub>
         </CollapsibleContent>
@@ -271,6 +302,7 @@ export function NotesTree({
 
       <NoteActionDialog
         action={action}
+        error={actionError}
         titleInput={titleInput}
         submitting={submitting}
         onTitleInputChange={setTitleInput}
@@ -288,6 +320,7 @@ export function NotesTree({
 // Notes 树动作弹层：替代 prompt/confirm，确保桌面容器可用。
 function NoteActionDialog(props: {
   action: NoteActionState | null
+  error: string | null
   titleInput: string
   submitting: boolean
   onTitleInputChange: (value: string) => void
@@ -300,6 +333,7 @@ function NoteActionDialog(props: {
 }) {
   const {
     action,
+    error,
     titleInput,
     submitting,
     onTitleInputChange,
@@ -330,7 +364,7 @@ function NoteActionDialog(props: {
           </DialogTitle>
           <DialogDescription>
             {action?.kind === "delete"
-              ? `确认删除“${action.title}”吗？`
+              ? `确认删除“${action.title}”吗？删除后会移入回收站，可随时恢复。`
               : action?.kind === "move"
                 ? `选择“${action.title}”要移动到的目录。`
                 : "请输入名称后确认。"}
@@ -370,12 +404,21 @@ function NoteActionDialog(props: {
           />
         ) : null}
 
+        {error ? (
+          <p className="text-sm text-destructive dark:text-red-400">{error}</p>
+        ) : null}
+
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
             取消
           </Button>
-          <Button type="button" onClick={() => void onConfirm()} disabled={submitting}>
-            确认
+          <Button
+            type="button"
+            variant={isDelete ? "destructive" : "default"}
+            onClick={() => void onConfirm()}
+            disabled={submitting}
+          >
+            {isDelete ? "确认删除" : "确认"}
           </Button>
         </DialogFooter>
       </DialogContent>

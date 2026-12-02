@@ -57,6 +57,7 @@
     "@tiptap/starter-kit": "^3.29.2",
     "clsx": "^2.1.1",
     "date-fns": "^4.4.0",
+    "dompurify": "^3.4.17",
     "highlight.js": "^11.11.1",
     "katex": "^0.18.1",
     "lodash.throttle": "^4.1.1",
@@ -101,7 +102,7 @@
     "typescript": "^5.9.3"
   },
   "build": {
-    "electronVersion": "37.0.0",
+    "electronVersion": "37.10.3",
     "appId": "com.hora.space",
     "productName": "HoraSpace",
     "asar": true,
@@ -118,8 +119,11 @@
       "electron/mail.cjs",
       "electron/space.cjs",
       "electron/updater.cjs",
+      "electron/sync-*.cjs",
+      "sync/protocol.cjs",
       "electron/resources/**/*",
-      "electron/node_modules/**/*"
+      "electron/node_modules/**/*",
+      "!electron/node_modules/electron/**/*"
     ],
     "extraResources": [
       {
@@ -138,7 +142,11 @@
       "icon": "icon/hora_space_icon.icns",
       "target": [
         "dmg"
-      ]
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "installer/entitlements.mac.plist",
+      "entitlementsInherit": "installer/entitlements.mac.plist"
     },
     "win": {
       "icon": "icon/hora_space_icon.ico",

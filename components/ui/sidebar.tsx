@@ -20,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import {
   Tooltip,
   TooltipContent,
+  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { PanelLeftIcon } from "lucide-react"
@@ -71,6 +72,11 @@ function SidebarProvider({
   // This is the internal state of the sidebar.
   // We use openProp and setOpenProp for control from outside the component.
   const [_open, _setOpen] = React.useState(defaultOpen)
+  React.useEffect(() => {
+    // 首次渲染后恢复上次桌面侧栏状态，保持服务器默认结构一致。
+    const stored = document.cookie.split("; ").find((entry) => entry.startsWith(`${SIDEBAR_COOKIE_NAME}=`))
+    if (stored) _setOpen(stored.endsWith("=true"))
+  }, [])
   const open = openProp ?? _open
   const setOpen = React.useCallback(
     (value: boolean | ((value: boolean) => boolean)) => {
@@ -96,12 +102,28 @@ function SidebarProvider({
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
-        event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
-        (event.metaKey || event.ctrlKey)
+        event.key !== SIDEBAR_KEYBOARD_SHORTCUT
+        || (!event.metaKey && !event.ctrlKey)
+        || event.altKey
+        || event.defaultPrevented
       ) {
-        event.preventDefault()
-        toggleSidebar()
+        return
       }
+
+      // 焦点在输入框/富文本编辑器内时不拦截，避免和编辑器 Cmd/Ctrl+B 加粗冲突。
+      const target = event.target
+      if (target instanceof HTMLElement) {
+        if (
+          target.tagName === "INPUT"
+          || target.tagName === "TEXTAREA"
+          || target.isContentEditable
+        ) {
+          return
+        }
+      }
+
+      event.preventDefault()
+      toggleSidebar()
     }
 
     window.addEventListener("keydown", handleKeyDown)
@@ -142,7 +164,8 @@ function SidebarProvider({
         )}
         {...props}
       >
-        {children}
+        {/* 侧栏菜单的 Tooltip 在展开和折叠时都需要 Radix 上下文。 */}
+        <TooltipProvider>{children}</TooltipProvider>
       </div>
     </SidebarContext.Provider>
   )

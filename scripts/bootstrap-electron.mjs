@@ -66,6 +66,21 @@ function warnAboutWindowsNodeVersion() {
   }
 }
 
+// Electron 目标版本从 electron/package.json 读取，避免与根配置各写一份导致 ABI 不匹配。
+function resolveElectronVersion() {
+  const electronPkg = JSON.parse(
+    fs.readFileSync(path.join(electronDir, "package.json"), "utf8"),
+  )
+  const rawVersion = electronPkg.devDependencies?.electron || electronPkg.dependencies?.electron || "37.0.0"
+  return String(rawVersion).replace(/^[\^~]/, "")
+}
+
+// 原生模块架构必须与目标安装包一致：Windows arm64 构建跑在 x64 runner 上时，
+// 不指定 --arch 会把 x64 的 better-sqlite3 打进 arm64 安装包，导致 ARM 设备无法启动。
+function resolveTargetArch() {
+  return String(process.env.HORA_ELECTRON_ARCH || process.env.npm_config_arch || process.arch)
+}
+
 try {
   warnAboutWindowsNodeVersion()
 
@@ -75,7 +90,10 @@ try {
     run(process.execPath, [npmExecPath, "install", "--foreground-scripts", "--loglevel", "info"], electronDir)
   }
 
-  // 依赖完整后再重编译关键原生模块，避免 Node / Electron ABI 不一致。
+  const electronVersion = resolveElectronVersion()
+  const targetArch = resolveTargetArch()
+
+  // 依赖完整后再重编译关键原生模块，避免 Node / Electron ABI 与架构不一致。
   run(
     process.execPath,
     [
@@ -83,7 +101,8 @@ try {
       "rebuild",
       "better-sqlite3",
       "--runtime=electron",
-      "--target=37.0.0",
+      `--target=${electronVersion}`,
+      `--arch=${targetArch}`,
       "--dist-url=https://electronjs.org/headers",
       "--foreground-scripts",
       "--loglevel",
@@ -92,7 +111,7 @@ try {
     electronDir,
   )
 
-  console.log("[hora] electron 依赖已准备完成")
+  console.log(`[hora] electron 依赖已准备完成 (electron ${electronVersion}, arch ${targetArch})`)
 } catch (error) {
   console.error("[hora] electron 依赖准备失败：")
   console.error(error instanceof Error ? error.message : error)

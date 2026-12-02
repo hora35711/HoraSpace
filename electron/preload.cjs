@@ -2,6 +2,24 @@
 const { contextBridge, ipcRenderer } = require("electron")
 
 contextBridge.exposeInMainWorld("horaDB", {
+  // 只桥接同步控制和公开状态，避免读取存储中的凭据。
+  notifyGitSyncOnline: () => ipcRenderer.invoke("git-sync:online"),
+  gitSyncStatus: () => ipcRenderer.invoke("git-sync:status"),
+  configureGitSync: (input) => ipcRenderer.invoke("git-sync:configure", input),
+  updateGitSyncToken: (token) => ipcRenderer.invoke("git-sync:update-token", token),
+  revealGitSyncRecoveryKey: () => ipcRenderer.invoke("git-sync:recovery-key"),
+  runGitSync: (choices) => ipcRenderer.invoke("git-sync:run", choices),
+  disconnectGitSync: () => ipcRenderer.invoke("git-sync:disconnect"),
+  onGitSyncStatus: (callback) => {
+    const listener = (_event, status) => callback(status)
+    ipcRenderer.on("git-sync:status", listener)
+    return () => ipcRenderer.removeListener("git-sync:status", listener)
+  },
+  onGitSyncApplied: (callback) => {
+    const listener = () => callback()
+    ipcRenderer.on("git-sync:applied", listener)
+    return () => ipcRenderer.removeListener("git-sync:applied", listener)
+  },
   listProjects: () => ipcRenderer.invoke("db:projects:list"),
   createProject: (input) => ipcRenderer.invoke("db:projects:create", input),
   getProject: (projectId) => ipcRenderer.invoke("db:projects:get", projectId),
@@ -21,6 +39,7 @@ contextBridge.exposeInMainWorld("horaDB", {
   updateTask: (input) => ipcRenderer.invoke("db:tasks:update", input),
   updateTaskStatus: (input) => ipcRenderer.invoke("db:tasks:updateStatus", input),
   deleteTask: (taskId) => ipcRenderer.invoke("db:tasks:delete", taskId),
+  restoreTask: (taskId) => ipcRenderer.invoke("db:tasks:restore", taskId),
   reorderTasks: (input) => ipcRenderer.invoke("db:tasks:reorder", input),
 
   listNotesByProject: (projectId) => ipcRenderer.invoke("db:noteLinks:listByProject", projectId),
@@ -70,6 +89,7 @@ contextBridge.exposeInMainWorld("horaDB", {
   renameMailFolder: (input) => ipcRenderer.invoke("mail:folders:rename", input),
   deleteMailFolder: (input) => ipcRenderer.invoke("mail:folders:delete", input),
   listMailMessages: (input) => ipcRenderer.invoke("mail:messages:list", input),
+  loadMailHistory: (input) => ipcRenderer.invoke("mail:messages:history", input),
   listMailReminderMessages: () => ipcRenderer.invoke("mail:messages:listReminders"),
   getMailMessage: (messageId) => ipcRenderer.invoke("mail:messages:get", messageId),
   updateMailMessageState: (input) => ipcRenderer.invoke("mail:messages:updateState", input),
@@ -94,6 +114,8 @@ contextBridge.exposeInMainWorld("horaDB", {
   saveMailDraft: (input) => ipcRenderer.invoke("mail:drafts:save", input),
   deleteMailDraft: (draftId) => ipcRenderer.invoke("mail:drafts:delete", draftId),
   sendMail: (input) => ipcRenderer.invoke("mail:send", input),
+  openMailAttachment: (input) => ipcRenderer.invoke("mail:attachments:open", input),
+  saveMailAttachmentAs: (input) => ipcRenderer.invoke("mail:attachments:saveAs", input),
 
   // 空间管理：首次引导、切换、重命名和路径迁移都走这里。
   getSpaceBootstrapState: () => ipcRenderer.invoke("db:spaces:bootstrapState"),
@@ -108,12 +130,18 @@ contextBridge.exposeInMainWorld("horaDB", {
   reloadSpaceRuntime: () => ipcRenderer.invoke("db:spaces:reload"),
 
   listNoteNodes: () => ipcRenderer.invoke("db:notes:list"),
+  getDashboardSnapshot: (projectIds) => ipcRenderer.invoke("db:dashboard:snapshot", projectIds),
   getNote: (noteId) => ipcRenderer.invoke("db:notes:get", noteId),
   readNoteContent: (noteId) => ipcRenderer.invoke("db:notes:read", noteId),
   saveNoteContent: (input) => ipcRenderer.invoke("db:notes:save", input),
+  saveNoteImage: (input) => ipcRenderer.invoke("db:notes:saveImage", input),
   createNoteNode: (input) => ipcRenderer.invoke("db:notes:create", input),
   renameNoteNode: (input) => ipcRenderer.invoke("db:notes:rename", input),
   deleteNoteNode: (input) => ipcRenderer.invoke("db:notes:delete", input),
+  listTrashEntries: () => ipcRenderer.invoke("db:notes:trash:list"),
+  restoreTrashEntry: (itemName) => ipcRenderer.invoke("db:notes:trash:restore", itemName),
+  purgeTrashEntry: (itemName) => ipcRenderer.invoke("db:notes:trash:purge", itemName),
+  purgeAllTrash: () => ipcRenderer.invoke("db:notes:trash:purgeAll"),
   moveNoteNode: (input) => ipcRenderer.invoke("db:notes:move", input),
   showNoteInFinder: (noteId) => ipcRenderer.invoke("shell:notes:showInFinder", noteId),
   openNoteWithDefaultApp: (noteId) => ipcRenderer.invoke("shell:notes:openDefault", noteId),
@@ -133,4 +161,18 @@ contextBridge.exposeInMainWorld("horaDB", {
       ipcRenderer.removeListener("spaces-changed", listener)
     }
   },
+
+  // 受控外链打开：预览/编辑器点击链接走主进程校验协议后交给系统浏览器。
+  openExternalLink: (url) => ipcRenderer.invoke("shell:openExternal", url),
+
+  // 关窗保存握手：主进程请求落盘时回调，渲染层保存完成后调用 notifyCloseFlushed 放行。
+  onBeforeClose: (callback) => {
+    // 回传请求编号，主进程可丢弃超时回执。
+    const listener = (_event, requestId) => callback(requestId)
+    ipcRenderer.on("app:before-close", listener)
+    return () => {
+      ipcRenderer.removeListener("app:before-close", listener)
+    }
+  },
+  notifyCloseFlushed: (result) => ipcRenderer.send("app:close-flushed", result),
 })

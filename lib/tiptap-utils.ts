@@ -352,16 +352,66 @@ export function selectionWithinConvertibleTypes(
 }
 
 /**
- * Handles image upload with progress tracking and abort capability
+ * 把 File 读取为 base64，期间按读取进度上报并可取消。
+ */
+function fileToBase64(
+  file: File,
+  onProgress?: (event: { progress: number }) => void,
+  abortSignal?: AbortSignal
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (abortSignal?.aborted) {
+      reject(new Error("Upload cancelled"))
+      return
+    }
+
+    const reader = new FileReader()
+    const onAbort = () => {
+      reader.abort()
+      reject(new Error("Upload cancelled"))
+    }
+    abortSignal?.addEventListener("abort", onAbort, { once: true })
+
+    reader.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress?.({ progress: Math.round((event.loaded / event.total) * 100) })
+      }
+    }
+    reader.onload = () => {
+      abortSignal?.removeEventListener("abort", onAbort)
+      const result = reader.result
+      if (typeof result !== "string") {
+        reject(new Error("读取图片失败"))
+        return
+      }
+      // data:image/png;base64,xxx -> 取 base64 部分。
+      const base64 = result.includes(",") ? result.split(",")[1] : result
+      onProgress?.({ progress: 100 })
+      resolve(base64)
+    }
+    reader.onerror = () => {
+      abortSignal?.removeEventListener("abort", onAbort)
+      reject(new Error("读取图片失败"))
+    }
+
+    reader.readAsDataURL(file)
+  })
+}
+
+/**
+ * 图片上传：写入空间 attachments 目录，返回相对路径写入 Markdown（Obsidian 兼容）。
+ * 编辑器与预览会通过 hora-asset:// 协议把相对路径解析回真实文件显示。
  * @param file The file to upload
  * @param onProgress Optional callback for tracking upload progress
  * @param abortSignal Optional AbortSignal for cancelling the upload
- * @returns Promise resolving to the URL of the uploaded image
+ * @param noteId 当前笔记 ID：用于计算相对路径；为空时按 vault 根相对处理
+ * @returns Promise resolving to the relative path of the saved image
  */
 export const handleImageUpload = async (
   file: File,
   onProgress?: (event: { progress: number }) => void,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  noteId?: string | null
 ): Promise<string> => {
   // Validate file
   if (!file) {
@@ -374,17 +424,59 @@ export const handleImageUpload = async (
     )
   }
 
-  // For demo/testing: Simulate upload progress. In production, replace the following code
-  // with your own upload implementation.
-  for (let progress = 0; progress <= 100; progress += 10) {
-    if (abortSignal?.aborted) {
-      throw new Error("Upload cancelled")
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    onProgress?.({ progress })
+  if (!file.type.startsWith("image/")) {
+    throw new Error("只支持图片文件")
   }
 
-  return "/images/tiptap-ui-placeholder-image.jpg"
+  const dataBase64 = await fileToBase64(file, onProgress, abortSignal)
+
+  const result = await window.horaDB?.saveNoteImage({
+    noteId: noteId ?? null,
+    fileName: file.name || "image.png",
+    dataBase64,
+  })
+
+  if (!result?.relativePath) {
+    throw new Error("图片保存失败")
+  }
+
+  return result.relativePath
+}
+
+/**
+ * 把 vault 相对路径转成 hora-asset:// 显示地址。
+ */
+export function toAssetUrl(vaultRelativePath: string): string {
+  return `hora-asset://vault/${vaultRelativePath.split("/").map(encodeURIComponent).join("/")}`
+}
+
+/**
+ * 把笔记中的图片相对路径按笔记所在目录解析为 vault 相对路径。
+ * 例如 baseDir "notes/Sub" + src "../attachments/a.png" -> "notes/attachments/a.png"。
+ */
+export function resolveVaultRelativePath(baseDir: string | null, src: string): string | null {
+  if (!baseDir) return null
+  const segments = `${baseDir}/${src}`.split("/")
+  const out: string[] = []
+  for (const segment of segments) {
+    if (!segment || segment === ".") continue
+    if (segment === "..") {
+      out.pop()
+      continue
+    }
+    out.push(segment)
+  }
+  return out.length > 0 ? out.join("/") : null
+}
+
+/**
+ * 编辑器/预览共用的图片 src 解析：http/data/hora-asset 原样返回，
+ * 相对路径按笔记目录解析为 hora-asset:// 地址；解析失败时保持原样。
+ */
+export function resolveImageSrcForDisplay(src: string, baseDir: string | null): string {
+  if (/^(https?:|data:|hora-asset:|file:)/i.test(src)) return src
+  const vaultRelative = resolveVaultRelativePath(baseDir, src)
+  return vaultRelative ? toAssetUrl(vaultRelative) : src
 }
 
 type ProtocolOptions = {

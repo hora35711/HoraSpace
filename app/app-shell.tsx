@@ -6,6 +6,7 @@ import * as React from "react"
 import { usePathname, useRouter } from "next/navigation"
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar"
 import { AppSidebar } from "@/app/AppSidebar/app-sidebar"
+import { notifyHoraDbUpdated } from "@/lib/hora-db"
 import { saveProjectsDetailHref } from "@/lib/projects-navigation-state"
 
 const SIDEBAR_WIDTH_STORAGE_KEY = "hora_sidebar_width"
@@ -35,6 +36,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   // 当前 sidebar 宽度（px）。
   const [sidebarWidth, setSidebarWidth] = React.useState<number>(SIDEBAR_WIDTH_DEFAULT)
+
+  // 同步应用后复用各业务页已有的更新事件，避免重载编辑器。
+  React.useEffect(() => window.horaDB?.onGitSyncApplied?.(() => {
+    for (const scope of ["project", "requirement", "task", "note"]) notifyHoraDbUpdated(scope)
+  }), [])
+
+  // Chromium 的网络状态恢复通知用来触发一次工作区补同步。
+  React.useEffect(() => {
+    const reconnect = () => { void window.horaDB?.notifyGitSyncOnline?.().catch(() => {}) }
+    window.addEventListener("online", reconnect)
+    return () => window.removeEventListener("online", reconnect)
+  }, [])
 
   // 首次加载时恢复上次宽度。
   React.useEffect(() => {
@@ -73,6 +86,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     previousPathnameRef.current = pathname
     previousHrefRef.current = currentHref
   }, [pathname])
+
+  React.useEffect(() => {
+    // 所有路由都回答关窗请求，编辑器保存失败时显式拒绝关闭。
+    return window.horaDB?.onBeforeClose(async (requestId) => {
+      const bridge = window as Window & { horaNotesBeforeNavigate?: () => Promise<void> }
+      try {
+        await bridge.horaNotesBeforeNavigate?.()
+        window.horaDB?.notifyCloseFlushed({ requestId, ok: true })
+      } catch {
+        window.horaDB?.notifyCloseFlushed({ requestId, ok: false })
+      }
+    })
+  }, [])
 
   React.useEffect(() => {
     // 系统通知点击后由主进程发来目标邮件地址，前端负责切换路由。
@@ -133,7 +159,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize sidebar"
+          aria-label="调整侧栏宽度"
+          aria-valuemin={SIDEBAR_WIDTH_MIN}
+          aria-valuemax={SIDEBAR_WIDTH_MAX}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          onKeyDown={(event) => {
+            // 分隔条可以使用方向键或 Home、End 操作。
+            const { key } = event
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return
+            event.preventDefault()
+            setSidebarWidth((width) => {
+              if (key === "Home") return SIDEBAR_WIDTH_MIN
+              if (key === "End") return SIDEBAR_WIDTH_MAX
+              return Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, width + (key === "ArrowLeft" ? -16 : 16)))
+            })
+          }}
           onPointerDown={handleResizeStart}
           className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition hover:bg-border md:block"
         />

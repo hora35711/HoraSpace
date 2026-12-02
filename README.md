@@ -62,9 +62,9 @@ dist-electron/releases/
 安装包命名示例：
 
 ```text
-HoraSpace-0.0.2-arm64.dmg
-HoraSpace-0.0.2-x64.exe
-HoraSpace-0.0.2-arm64.exe
+HoraSpace-2.0.1-arm64.dmg
+HoraSpace-2.0.1-x64.exe
+HoraSpace-2.0.1-arm64.exe
 ```
 
 ## GitHub Actions

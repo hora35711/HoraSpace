@@ -36,13 +36,11 @@ import {
   REQUIREMENT_STATUS_LABEL,
   TASK_STATUS_LABEL,
 } from "@/lib/project-style"
+import { useT } from "@/lib/app-language"
 import {
-  getNote,
+  getDashboardSnapshot,
   listNoteNodes,
-  listNotesByProject,
   listProjects,
-  listRequirementsByProject,
-  listTasksByProject,
   type LinkedNoteRecord,
   type NoteNodeRow,
   type Priority,
@@ -63,9 +61,7 @@ import {
   isValid,
   parseISO,
   startOfDay,
-  startOfWeek,
   subDays,
-  subWeeks,
 } from "date-fns"
 import {
   Activity,
@@ -239,12 +235,13 @@ function buildBuckets(range: TimeRange) {
     })) as ChartBucket[]
   }
 
-  const start = startOfWeek(subWeeks(now, 11), { weekStartsOn: 1 })
+  // 按自然周展示，但首尾桶严格裁切到最近 90 天。
+  const start = startOfDay(subDays(now, 89))
   return eachWeekOfInterval({ start, end: now }, { weekStartsOn: 1 }).map((weekStart) => ({
     key: weekStart.toISOString(),
     label: `${format(weekStart, "M/d")}`,
-    start: startOfDay(weekStart),
-    end: endOfWeek(weekStart, { weekStartsOn: 1 }),
+    start: weekStart < start ? start : weekStart,
+    end: new Date(Math.min(now.getTime(), endOfWeek(weekStart, { weekStartsOn: 1 }).getTime())),
   })) as ChartBucket[]
 }
 
@@ -379,6 +376,7 @@ function ChartEmptyState(props: { title: string; description: string; icon: Reac
 }
 
 export default function DashboardPage() {
+  const t = useT()
   const router = useRouter()
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
@@ -393,33 +391,30 @@ export default function DashboardPage() {
     linkedNotesByProject: {},
   })
 
-  const loadDashboard = React.useCallback(async () => {
-    setLoading(true)
+  const loadDashboard = React.useCallback(async (silent = false) => {
+    // 后台刷新不闪烁骨架屏，只更新数据。
+    if (!silent) setLoading(true)
     setError(null)
 
     try {
       const [projects, noteNodes] = await Promise.all([listProjects(), listNoteNodes()])
+      // 聚合查询：一次 IPC 返回所有项目的任务/需求/关联笔记，替代数百次逐项目/逐笔记查询。
+      const snapshot = await getDashboardSnapshot(projects.map((project) => project.id))
 
-      const taskRows = await Promise.all(projects.map((project) => listTasksByProject(project.id)))
-      const requirementRows = await Promise.all(projects.map((project) => listRequirementsByProject(project.id)))
-      const linkedRows = await Promise.all(
-        projects.map(async (project) => [project.id, await listNotesByProject(project.id)] as const),
-      )
-
-      const noteFiles = noteNodes.filter((node: NoteNodeRow) => node.nodeType === "file")
-      const noteDetails = await Promise.all(
-        noteFiles.map(async (note: NoteNodeRow) => {
-          const detail = await getNote(note.id)
-          return detail ? { id: detail.id, title: detail.title, updatedAt: detail.updatedAt } : null
-        }),
-      )
+      const noteFiles = noteNodes
+        .filter((node: NoteNodeRow) => node.nodeType === "file")
+        .map((node: NoteNodeRow) => ({
+          id: node.id,
+          title: node.title,
+          updatedAt: node.updatedAt ?? "",
+        }))
 
       setData({
         projects,
-        requirements: requirementRows.flat(),
-        tasks: taskRows.flat(),
-        noteFiles: noteDetails.filter(Boolean) as NoteFileStat[],
-        linkedNotesByProject: Object.fromEntries(linkedRows),
+        requirements: snapshot.requirements,
+        tasks: snapshot.tasks,
+        noteFiles,
+        linkedNotesByProject: snapshot.linkedNotesByProject,
       })
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "加载看板失败")
@@ -434,16 +429,29 @@ export default function DashboardPage() {
 
   React.useEffect(() => {
     // 数据或空间切换后刷新看板，保持 dashboard 始终和其他页面同步。
-    const handleDbUpdate = () => {
-      void loadDashboard()
+    // 防抖 300ms 合并连续事件；邮件状态变化与看板无关，直接忽略；后台刷新不闪骨架屏。
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleRefresh = (silent = false) => {
+      if (refreshTimer) clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        void loadDashboard(silent)
+      }, 300)
+    }
+
+    const handleDbUpdate = (event: Event) => {
+      const detail = (event as CustomEvent).detail as { scope?: string } | undefined
+      if (detail?.scope === "mail") return
+      scheduleRefresh(true)
     }
     window.addEventListener("hora:db-updated", handleDbUpdate as EventListener)
     const unsubscribeSpaces = window.horaDB?.onSpacesChanged?.(() => {
-      void loadDashboard()
+      scheduleRefresh(false)
     })
 
     return () => {
       window.removeEventListener("hora:db-updated", handleDbUpdate as EventListener)
+      if (refreshTimer) clearTimeout(refreshTimer)
       unsubscribeSpaces?.()
     }
   }, [loadDashboard])
@@ -475,12 +483,20 @@ export default function DashboardPage() {
   const projectDoneCount = projects.filter((project) => project.status === "done").length
   const requirementDoneCount = requirements.filter((item) => item.status === "done").length
   const taskDoneCount = tasks.filter((item) => item.status === "done" || item.isCompleted === 1).length
-  const noteCount = data.noteFiles.length
+  // 笔记卡片和趋势使用相同的项目范围。
+  const noteCount = noteScopeFiles.length
   const linkedNoteCount = linkedNotes.length
-  const overdueTaskCount = tasks.filter((task) => {
+  // 截止日为自然日，当日结束后才计为逾期。已取消和已完成的任务不参与待办。
+  const openTasks = tasks.filter((task) => task.status !== "done" && task.status !== "cancelled" && task.isCompleted !== 1)
+  const today = new Date()
+  const dueNow = startOfDay(today).getTime()
+  const overdueTaskCount = openTasks.filter((task) => {
     const due = toDate(task.dueAt)
-    if (!due) return false
-    return due.getTime() < Date.now() && task.status !== "done" && task.isCompleted !== 1
+    return due && startOfDay(due).getTime() < dueNow
+  }).length
+  const dueToday = openTasks.filter((task) => {
+    const due = toDate(task.dueAt)
+    return due && startOfDay(due).getTime() === dueNow
   }).length
 
   const projectCompletion = completionRate(projectDoneCount, projects.length)
@@ -490,15 +506,15 @@ export default function DashboardPage() {
 
   const activityData = React.useMemo(() => {
     return buildSeriesData(timeBuckets, {
-      tasks: tasks.map((task) => task.completedAt || task.updatedAt),
+      tasks: tasks.map((task) => task.completedAt),
       notes: noteScopeFiles.map((note) => note.updatedAt),
     })
   }, [noteScopeFiles, tasks, timeBuckets])
 
   const cycleData = React.useMemo(() => {
     return buildSeriesData(timeBuckets, {
-      requirements: requirements.map((item) => item.completedAt || item.updatedAt),
-      projects: projects.map((project) => project.completedAt || project.updatedAt),
+      requirements: requirements.map((item) => item.completedAt),
+      projects: projects.map((project) => project.completedAt),
     })
   }, [projects, requirements, timeBuckets])
 
@@ -782,6 +798,26 @@ export default function DashboardPage() {
     )
   }
 
+  if (error) {
+    // 加载失败必须优先于空态展示：绝不能把“数据没读出来”伪装成“没有数据”。
+    return (
+      <main className="flex min-h-screen w-full items-center justify-center p-4 md:p-6">
+        <Empty className="max-w-xl rounded-2xl border border-destructive/30 bg-card py-12">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Folder className="size-4" />
+            </EmptyMedia>
+            <EmptyTitle>{t("dashboardLoadFailedTitle")}</EmptyTitle>
+            <EmptyDescription>{error}</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent className="flex-row flex-wrap justify-center gap-2">
+            <Button type="button" onClick={() => void loadDashboard()}>{t("retry")}</Button>
+          </EmptyContent>
+        </Empty>
+      </main>
+    )
+  }
+
   if (!hasContent) {
     // 空状态保持干净，不硬塞图表，让用户先去创建项目和任务。
     return (
@@ -791,23 +827,23 @@ export default function DashboardPage() {
             <EmptyMedia variant="icon">
               <Folder className="size-4" />
             </EmptyMedia>
-            <EmptyTitle>还没有可展示的数据</EmptyTitle>
-            <EmptyDescription>先创建项目、需求、任务或笔记，Dashboard 会自动变成完整看板。</EmptyDescription>
+            <EmptyTitle>{t("dashboardEmptyTitle")}</EmptyTitle>
+            <EmptyDescription>{t("dashboardEmptyDescription")}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row justify-center gap-2">
             <Button asChild>
               <Link
-                href={PROJECTS_LIST_HREF}
+                href={`${PROJECTS_LIST_HREF}&create=1`}
                 onClick={() => {
                   // 空状态里也直接回到项目一级列表，避免把用户丢到空白项目详情页。
                   saveProjectsListSnapshot()
                 }}
               >
-                查看项目
+                {t("createProjectTitle")}
               </Link>
             </Button>
             <Button asChild variant="outline">
-              <Link href="/tasks">查看任务</Link>
+              <Link href="/tasks?create=1">{t("createTaskTitle")}</Link>
             </Button>
           </EmptyContent>
         </Empty>
@@ -821,7 +857,7 @@ export default function DashboardPage() {
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline" className="rounded-full px-3 py-1 text-xs">
-              整体看板
+              {t("overallDashboard")}
             </Badge>
           </div>
         </div>
@@ -861,7 +897,7 @@ export default function DashboardPage() {
               }}
             >
               <ArrowUpRight className="mr-2 size-4" />
-              去项目
+              {t("goToProjects")}
             </Link>
           </Button>
         </div>
@@ -869,9 +905,16 @@ export default function DashboardPage() {
 
       {error ? (
         <Card className="border-destructive/30 bg-destructive/5">
-          <CardContent className="py-4 text-sm text-destructive">{error}</CardContent>
+          <CardContent role="alert" className="py-4 text-sm text-destructive">{error}</CardContent>
         </Card>
       ) : null}
+
+      {/* 先展示可行动的事项，再展开统计图表。 */}
+      <section aria-label="今日待办" className="flex flex-wrap items-center gap-3 rounded-lg border bg-card p-3">
+        <span className="font-medium">今日到期 {dueToday} 项</span>
+        <span className="text-sm text-muted-foreground">逾期 {overdueTaskCount} 项</span>
+        <Button asChild size="sm" variant="outline"><Link href="/tasks">查看任务</Link></Button>
+      </section>
 
       <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
         <DashboardMetricCard

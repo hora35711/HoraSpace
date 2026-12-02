@@ -20,6 +20,7 @@ type SpaceDialogProps = {
   defaultName?: string
   defaultPath?: string
   lockName?: boolean
+  required?: boolean
   onOpenChange: (open: boolean) => void
   onSubmit: (input: { name: string; rootPath: string }) => Promise<void> | void
 }
@@ -34,6 +35,7 @@ export function SpaceDialog({
   defaultName = "",
   defaultPath = "",
   lockName = false,
+  required = false,
   onOpenChange,
   onSubmit,
 }: SpaceDialogProps) {
@@ -52,12 +54,15 @@ export function SpaceDialog({
   }, [open, defaultName, defaultPath])
 
   async function handlePickFolder() {
-    const result = await window.horaDB?.pickSpaceDirectory?.({
-      defaultPath: rootPath || defaultPath,
-    })
-
-    if (!result || result.canceled || !result.filePath) return
-    setRootPath(result.filePath)
+    // 目录选择由桌面平台提供，失败时在当前表单说明处理方式。
+    setError("")
+    try {
+      if (!window.horaDB?.pickSpaceDirectory) throw new Error("请在 HoraSpace 桌面应用中选择目录。")
+      const result = await window.horaDB.pickSpaceDirectory({ defaultPath: rootPath || defaultPath })
+      if (!result.canceled && result.filePath) setRootPath(result.filePath)
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "目录选择失败，请重试。")
+    }
   }
 
   async function handleSubmit() {
@@ -90,7 +95,7 @@ export function SpaceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" showCloseButton={!required && !saving}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
@@ -122,20 +127,17 @@ export function SpaceDialog({
                 {t("choose")}
               </Button>
             </div>
-            <p className="text-xs text-muted-foreground">
-              {mode === "create"
-                ? t("selectSpaceDirectoryDescription")
-                : "选择新的文件夹后只会移动 hora.db、vault 和 plugins，并更新数据库路径。"}
-            </p>
+            {mode === "migrate" ? <p className="text-xs text-muted-foreground">选择迁移后的数据保存目录。</p> : null}
           </div>
 
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+          {/* 启动必须选空间时隐藏无法执行的取消操作。 */}
+          {!required && <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
             {t("cancel")}
-          </Button>
+          </Button>}
           <Button onClick={() => void handleSubmit()} disabled={saving}>
             {submitLabel}
           </Button>

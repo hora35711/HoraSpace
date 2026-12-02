@@ -1,11 +1,14 @@
 "use client"
 
+import { formatDate, getDateRangeError } from "@/lib/format-date"
+
 // Project 详情页：项目容器下分开展示需求层与真正的执行任务层。
 
 import { useEffect, useMemo, useRef, useState } from "react"
 import type { MutableRefObject, ReactNode } from "react"
 import { useParams, useRouter, useSearchParams } from "next/navigation"
 import Link from "next/link"
+import { useT } from "@/lib/app-language"
 import { ArrowLeft, Check, FileDown, GripVertical, Info, Link as LinkIcon, Pencil, Plus, Trash2, Wand2, X } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -186,6 +189,7 @@ type NoteTreeNode = NoteNodeRow & {
 }
 
 export default function ProjectDetailPage() {
+  const t = useT()
   const params = useParams<{ projectId: string }>()
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -223,6 +227,8 @@ export default function ProjectDetailPage() {
     status: "todo" as RequirementStatus,
     priority: "normal" as Priority,
     color: COLOR_OPTIONS[0],
+    startedAt: "",
+    dueAt: "",
   })
   const [taskForm, setTaskForm] = useState({
     id: "",
@@ -458,7 +464,7 @@ export default function ProjectDetailPage() {
   }, [filteredRequirements, filteredTasks])
 
   const openCreateRequirement = () => {
-    setRequirementForm({ id: "", title: "", description: "", status: "todo", priority: "normal", color: COLOR_OPTIONS[0] })
+    setRequirementForm({ id: "", title: "", description: "", status: "todo", priority: "normal", color: COLOR_OPTIONS[0], startedAt: "", dueAt: "" })
   }
 
   const openEditRequirement = (requirement: RequirementRecord) => {
@@ -468,7 +474,9 @@ export default function ProjectDetailPage() {
       description: requirement.description || "",
       status: requirement.status,
       priority: requirement.priority,
-      color: requirement.color || COLOR_OPTIONS[0],
+      color: requirement.color || "",
+      startedAt: requirement.startedAt?.slice(0, 10) || "",
+      dueAt: requirement.dueAt?.slice(0, 10) || "",
     })
   }
 
@@ -495,7 +503,7 @@ export default function ProjectDetailPage() {
       description: task.description || "",
       status: task.status,
       priority: task.priority,
-      color: task.color || COLOR_OPTIONS[0],
+      color: task.color || "",
       requirementId: task.requirementId || "",
       startedAt: task.startedAt || "",
       dueAt: task.dueAt || "",
@@ -521,23 +529,39 @@ export default function ProjectDetailPage() {
 
   const handleSaveRequirement = async () => {
     const title = requirementForm.title.trim()
-    if (!title || !projectId) return
+    if (!title || !projectId) {
+      const message = "请填写需求标题"
+      setError(message)
+      throw new Error(message)
+    }
+    // 与移动端使用同一自然日范围，并允许清除已同步日期。
+    const dateError = getDateRangeError(requirementForm)
+    if (dateError) throw new Error(dateError)
+    const dates = { startedAt: requirementForm.startedAt || null, dueAt: requirementForm.dueAt || null }
     try {
       setError(null)
       if (requirementForm.id) {
-        await updateRequirement({ ...requirementForm, id: requirementForm.id, description: requirementForm.description || null })
+        await updateRequirement({ ...requirementForm, ...dates, color: requirementForm.color || null, id: requirementForm.id, description: requirementForm.description || null })
       } else {
-        await createRequirement({ projectId, ...requirementForm, description: requirementForm.description || undefined })
+        await createRequirement({ projectId, ...requirementForm, ...dates, color: requirementForm.color || null, description: requirementForm.description || undefined })
       }
       await refreshAll()
     } catch (err) {
+      // 弹窗保持打开并在内部展示错误，用户输入不丢失。
       setError(err instanceof Error ? err.message : "保存需求失败")
+      throw err
     }
   }
 
   const handleSaveTask = async () => {
+    const dateError = getDateRangeError(taskForm)
+    if (dateError) throw new Error(dateError)
     const title = taskForm.title.trim()
-    if (!title || !projectId) return
+    if (!title || !projectId) {
+      const message = "请填写任务标题"
+      setError(message)
+      throw new Error(message)
+    }
     try {
       setError(null)
       const payload = {
@@ -545,7 +569,7 @@ export default function ProjectDetailPage() {
         description: taskForm.description || undefined,
         status: taskForm.status,
         priority: taskForm.priority,
-        color: taskForm.color,
+        color: taskForm.color || null,
         requirementId: taskForm.requirementId || null,
         startedAt: taskForm.startedAt || null,
         dueAt: taskForm.dueAt || null,
@@ -558,14 +582,20 @@ export default function ProjectDetailPage() {
       }
       await refreshAll()
     } catch (err) {
+      // 弹窗保持打开并在内部展示错误，用户输入不丢失。
       setError(err instanceof Error ? err.message : "保存任务失败")
+      throw err
     }
   }
 
   const handleSaveBatch = async () => {
     if (!projectId) return
     const rows = parseBatchText(batchText)
-    if (rows.length === 0) return
+    if (rows.length === 0) {
+      const message = "批量内容不能为空，请先填写内容"
+      setError(message)
+      throw new Error(message)
+    }
 
     try {
       setError(null)
@@ -592,7 +622,9 @@ export default function ProjectDetailPage() {
       setBatchText("")
       await refreshAll()
     } catch (err) {
+      // 弹窗保持打开并在内部展示错误，用户输入不丢失。
       setError(err instanceof Error ? err.message : "批量创建失败")
+      throw err
     }
   }
 
@@ -703,24 +735,32 @@ export default function ProjectDetailPage() {
     }
   }
 
-  const handleRequirementDrop = async (targetId: string) => {
-    if (!draggedRequirementId || draggedRequirementId === targetId || !projectId) return
-    const nextRows = moveRowToTarget(sortedRequirements, draggedRequirementId, targetId)
+  // 拖拽与可点击的上移、下移共用同一个排序入口。
+  const handleRequirementDrop = async (targetId: string, sourceId = draggedRequirementId) => {
+    if (!sourceId || sourceId === targetId || !projectId) return
+    const nextRows = moveRowToTarget(sortedRequirements, sourceId, targetId)
     setDraggedRequirementId(null)
     if (!nextRows) return
-    setRequirements(nextRows.map((row, sortOrder) => ({ ...row, sortOrder })))
-    await reorderRequirements({ projectId, items: nextRows.map((row, sortOrder) => ({ id: row.id, sortOrder })) })
-    await refreshAll()
+    try {
+      await reorderRequirements({ projectId, items: nextRows.map((row, sortOrder) => ({ id: row.id, sortOrder })) })
+      await refreshAll()
+    } catch {
+      setError("排序保存失败，请重试。")
+    }
   }
 
-  const handleTaskDrop = async (targetId: string) => {
-    if (!draggedTaskId || draggedTaskId === targetId || !projectId) return
-    const nextRows = moveRowToTarget(sortedTasks, draggedTaskId, targetId)
+  // 拖拽与可点击的上移、下移共用同一个排序入口。
+  const handleTaskDrop = async (targetId: string, sourceId = draggedTaskId) => {
+    if (!sourceId || sourceId === targetId || !projectId) return
+    const nextRows = moveRowToTarget(sortedTasks, sourceId, targetId)
     setDraggedTaskId(null)
     if (!nextRows) return
-    setTasks(nextRows.map((row, sortOrder) => ({ ...row, sortOrder })))
-    await reorderTasks({ projectId, items: nextRows.map((row, sortOrder) => ({ id: row.id, sortOrder })) })
-    await refreshAll()
+    try {
+      await reorderTasks({ projectId, items: nextRows.map((row, sortOrder) => ({ id: row.id, sortOrder })) })
+      await refreshAll()
+    } catch {
+      setError("排序保存失败，请重试。")
+    }
   }
 
   const syncPanelScroll = (source: "requirements" | "tasks") => {
@@ -740,7 +780,24 @@ export default function ProjectDetailPage() {
   }
 
   if (!project) {
-    return <main className="w-full p-6 text-sm text-muted-foreground md:p-8">正在加载项目...</main>
+    // 加载失败时给出错误与重试/返回入口，不能让用户永远停在“正在加载项目”。
+    if (error) {
+      return (
+        <main className="flex min-h-[60vh] w-full flex-col items-center justify-center gap-3 p-6 text-sm md:p-8">
+          <p className="text-destructive dark:text-red-400">{error}</p>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" onClick={() => window.location.reload()}>
+              重试
+            </Button>
+            <Button type="button" variant="outline" onClick={() => router.push("/projects")}>
+              {t("backToProjectList")}
+            </Button>
+          </div>
+        </main>
+      )
+    }
+
+    return <main className="w-full p-6 text-sm text-muted-foreground md:p-8">{t("projectDetailLoading")}</main>
   }
 
   return (
@@ -800,7 +857,7 @@ export default function ProjectDetailPage() {
             <DialogTrigger asChild>
               <Button type="button" variant="outline">
                 <Wand2 className="size-4" />
-                快速编辑
+                {t("quickEdit")}
               </Button>
             </DialogTrigger>
             <BatchDialog
@@ -811,12 +868,12 @@ export default function ProjectDetailPage() {
           </Dialog>
           <Button type="button" variant="outline" onClick={() => void handleExportProjectToNote()}>
             <FileDown className="size-4" />
-            导出文件
+            {t("exportFile")}
           </Button>
           <Tabs value={viewMode} onValueChange={(value) => setViewMode(value as "task" | "requirement")} className="w-auto">
             <TabsList className="grid h-9 w-40 grid-cols-2">
-              <TabsTrigger value="requirement">需求</TabsTrigger>
-              <TabsTrigger value="task">任务</TabsTrigger>
+              <TabsTrigger value="requirement">{t("requirements")}</TabsTrigger>
+              <TabsTrigger value="task">{t("tasks")}</TabsTrigger>
             </TabsList>
           </Tabs>
           <Select
@@ -826,10 +883,10 @@ export default function ProjectDetailPage() {
             }
           >
             <SelectTrigger className="w-40">
-              <SelectValue placeholder={`全部${viewMode === "task" ? "任务" : "需求"}状态`} />
+              <SelectValue placeholder={t("allStatuses")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ALL_FILTER_VALUE}>全部{viewMode === "task" ? "任务" : "需求"}状态</SelectItem>
+              <SelectItem value={ALL_FILTER_VALUE}>{t("allStatuses")}</SelectItem>
               {Object.entries(activeStatusText).map(([value, label]) => (
                 <SelectItem key={value} value={value}>
                   {label}
@@ -842,10 +899,10 @@ export default function ProjectDetailPage() {
             onValueChange={(value) => setPriorityFilter(value === ALL_FILTER_VALUE ? "all" : (value as Priority))}
           >
             <SelectTrigger className="w-36">
-              <SelectValue placeholder="全部紧急程度" />
+              <SelectValue placeholder={t("allPriorities")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ALL_FILTER_VALUE}>全部紧急程度</SelectItem>
+              <SelectItem value={ALL_FILTER_VALUE}>{t("allPriorities")}</SelectItem>
               {Object.entries(PRIORITY_TEXT).map(([value, label]) => (
                 <SelectItem key={value} value={value}>
                   {label}
@@ -894,7 +951,7 @@ export default function ProjectDetailPage() {
               <p className="text-xs text-muted-foreground">按需求分列展示任务卡片，适合看每个列里的待办。</p>
             </div>
             <Button type="button" variant="outline" onClick={() => void handleSaveBatch()}>
-              快速编辑
+              {t("quickEdit")}
             </Button>
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-4">
@@ -1117,7 +1174,7 @@ export default function ProjectDetailPage() {
           <CardHeader className="flex-row items-center justify-between gap-3 space-y-0 px-4 pt-4">
             <div className="flex items-center gap-2 text-sm font-medium">
               <LinkIcon className="size-4" />
-              关联笔记
+              {t("linkedNotes")}
             </div>
             <Dialog>
               <DialogTrigger asChild>
@@ -1127,7 +1184,7 @@ export default function ProjectDetailPage() {
               </DialogTrigger>
               <DialogContent className="sm:max-w-lg">
                 <DialogHeader>
-                  <DialogTitle>选择关联笔记</DialogTitle>
+                  <DialogTitle>{t("linkedNotes")}</DialogTitle>
                   <DialogDescription>按目录结构勾选一个或多个文件，确认后再写入项目关联。</DialogDescription>
                 </DialogHeader>
                 <div className="max-h-[360px] overflow-y-auto rounded-md border border-border p-2">
@@ -1154,7 +1211,7 @@ export default function ProjectDetailPage() {
           </CardHeader>
           <CardContent className="px-4 pb-4 pt-0">
           {linkedNotes.length === 0 ? (
-            <p className="text-sm text-muted-foreground">暂无关联笔记。</p>
+            <p className="text-sm text-muted-foreground">{t("empty")}</p>
           ) : (
             <div className="space-y-2">
               {linkedNotes.map((note) => (
@@ -1416,6 +1473,7 @@ function ConfirmDeleteButton(props: {
   description: string
   onConfirm: () => Promise<void>
 }) {
+  const t = useT()
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
@@ -1430,7 +1488,7 @@ function ConfirmDeleteButton(props: {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>取消</AlertDialogCancel>
-          <AlertDialogAction onClick={() => void props.onConfirm()}>确认删除</AlertDialogAction>
+          <AlertDialogAction variant="destructive" onClick={() => void props.onConfirm()}>确认删除</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -1443,7 +1501,7 @@ function RequirementList(props: {
   nodeRefs: MutableRefObject<Record<string, HTMLDivElement | null>>
   draggedId: string | null
   onDragStart: (id: string | null) => void
-  onDrop: (id: string) => Promise<void>
+  onDrop: (id: string, sourceId?: string) => Promise<void>
   onFlash: (id: string) => void
   onEdit: (row: RequirementRecord) => void
   onDelete: (id: string) => Promise<void>
@@ -1454,6 +1512,8 @@ function RequirementList(props: {
     status: RequirementStatus
     priority: Priority
     color: string
+    startedAt: string
+    dueAt: string
   }
   onFormChange: (form: {
     id: string
@@ -1462,9 +1522,12 @@ function RequirementList(props: {
     status: RequirementStatus
     priority: Priority
     color: string
+    startedAt: string
+    dueAt: string
   }) => void
   onSave: () => Promise<void>
 }) {
+  const t = useT()
   return (
     <div className="space-y-2">
       {props.rows.map((row) => {
@@ -1515,10 +1578,23 @@ function RequirementList(props: {
                 <RequirementDialog form={props.dialogForm} onFormChange={props.onFormChange} onSave={props.onSave} />
               </Dialog>
               <ConfirmDeleteButton
-                title="确认删除需求？"
-                description="删除需求会同时删除它下面的任务。该操作会软删除数据，不会影响 Notes 文件。"
+                title={t("confirmDeleteRequirement")}
+                description={t("requirementDeleteDescription")}
                 onConfirm={() => props.onDelete(row.id)}
               />
+              {/* 按钮和拖拽提供同一排序能力。 */}
+              {([-1, 1] as const).map((offset) => {
+                const neighbor = props.rows[props.rows.indexOf(row) + offset]
+                const target = neighbor && compareByStatusThenPriority({ ...row, sortOrder: 0 }, { ...neighbor, sortOrder: 0 }) === 0 && props.doneMap.get(row.id) === props.doneMap.get(neighbor.id) ? neighbor : null
+                const action = offset === -1 ? "上移" : "下移"
+                return (
+                  <Button key={action} type="button" variant="ghost" size="icon-sm" disabled={!target}
+                    aria-label={`${action} ${row.title}`} title={action}
+                    onClick={() => target && void props.onDrop(target.id, row.id)}>
+                    <span aria-hidden="true">{offset === -1 ? "↑" : "↓"}</span>
+                  </Button>
+                )
+              })}
               <Button
                 type="button"
                 variant="ghost"
@@ -1544,7 +1620,7 @@ function RequirementList(props: {
             <EmptyMedia variant="icon">
               <Plus className="size-4" />
             </EmptyMedia>
-            <EmptyTitle>暂无需求</EmptyTitle>
+            <EmptyTitle>{t("noRequirements")}</EmptyTitle>
             <EmptyDescription>先创建一个需求，再给它挂任务。</EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -1559,7 +1635,7 @@ function TaskList(props: {
   nodeRefs: MutableRefObject<Record<string, HTMLDivElement | null>>
   draggedId: string | null
   onDragStart: (id: string | null) => void
-  onDrop: (id: string) => Promise<void>
+  onDrop: (id: string, sourceId?: string) => Promise<void>
   onFlash: (row: TaskRecord) => void
   onEdit: (row: TaskRecord) => void
   onViewDetail: (row: TaskRecord) => void
@@ -1591,6 +1667,7 @@ function TaskList(props: {
   }) => void
   onSave: () => Promise<void>
 }) {
+  const t = useT()
   return (
     <div className="space-y-2">
       {props.rows.map((row) => {
@@ -1649,10 +1726,23 @@ function TaskList(props: {
                 <TaskDialog form={props.dialogForm} requirements={props.requirements} onFormChange={props.onFormChange} onSave={props.onSave} />
               </Dialog>
               <ConfirmDeleteButton
-                title="确认删除任务？"
-                description="删除任务会将该任务从项目和全局 Tasks 视图中隐藏。该操作会软删除数据。"
+                title={t("confirmDeleteTask")}
+                description={t("taskDeleteDescription")}
                 onConfirm={() => props.onDelete(row.id)}
               />
+              {/* 按钮和拖拽提供同一排序能力。 */}
+              {([-1, 1] as const).map((offset) => {
+                const neighbor = props.rows[props.rows.indexOf(row) + offset]
+                const target = neighbor && compareByStatusThenPriority({ ...row, sortOrder: 0 }, { ...neighbor, sortOrder: 0 }) === 0 && row.requirementId === neighbor.requirementId ? neighbor : null
+                const action = offset === -1 ? "上移" : "下移"
+                return (
+                  <Button key={action} type="button" variant="ghost" size="icon-sm" disabled={!target}
+                    aria-label={`${action} ${row.title}`} title={action}
+                    onClick={() => target && void props.onDrop(target.id, row.id)}>
+                    <span aria-hidden="true">{offset === -1 ? "↑" : "↓"}</span>
+                  </Button>
+                )
+              })}
               <Button
                 type="button"
                 variant="ghost"
@@ -1678,12 +1768,53 @@ function TaskList(props: {
             <EmptyMedia variant="icon">
               <Plus className="size-4" />
             </EmptyMedia>
-            <EmptyTitle>暂无任务</EmptyTitle>
-            <EmptyDescription>先创建一个任务，或者调整筛选条件。</EmptyDescription>
+            <EmptyTitle>{t("noTasks")}</EmptyTitle>
+            <EmptyDescription>{t("noTasksDescription")}</EmptyDescription>
           </EmptyHeader>
         </Empty>
       ) : null}
     </div>
+  )
+}
+
+// 提交按钮不包 DialogClose：校验/保存失败时弹窗保持打开并在内部展示错误，成功后自动关闭。
+function DialogSaveFooter(props: {
+  onSave: () => Promise<void>
+  saveLabel?: string
+}) {
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const closeRef = useRef<HTMLSpanElement | null>(null)
+
+  const handleSaveClick = async () => {
+    setError(null)
+    setSaving(true)
+    try {
+      await props.onSave()
+      // 保存成功后通过隐藏的关闭触发器关闭弹窗。
+      closeRef.current?.click()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存失败")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <>
+      {error ? (
+        <p className="text-sm text-destructive dark:text-red-400">{error}</p>
+      ) : null}
+      <DialogFooter>
+        <DialogClose asChild><Button type="button" variant="outline">取消</Button></DialogClose>
+        <Button type="button" disabled={saving} onClick={() => void handleSaveClick()}>
+          {saving ? "保存中…" : props.saveLabel || "保存"}
+        </Button>
+        <DialogClose asChild>
+          <span ref={closeRef} className="hidden" aria-hidden="true" />
+        </DialogClose>
+      </DialogFooter>
+    </>
   )
 }
 
@@ -1692,11 +1823,12 @@ function BatchDialog(props: {
   onValueChange: (value: string) => void
   onSave: () => Promise<void>
 }) {
+  const t = useT()
   return (
     <DialogContent className="sm:max-w-2xl">
       <DialogHeader>
-        <DialogTitle>快速编辑</DialogTitle>
-        <DialogDescription>每行一个需求，冒号或竖线后填写该需求下的多个任务。</DialogDescription>
+        <DialogTitle>{t("quickEdit")}</DialogTitle>
+        <DialogDescription>{t("batchDescription")}</DialogDescription>
       </DialogHeader>
       <div className="space-y-2">
         <Label htmlFor="batch-requirements">批量内容</Label>
@@ -1708,10 +1840,7 @@ function BatchDialog(props: {
           placeholder={"登录模块: 登录表单, 忘记密码, 验证错误提示\n支付模块 | 创建订单, 支付回调, 退款入口"}
         />
       </div>
-      <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline">取消</Button></DialogClose>
-        <DialogClose asChild><Button type="button" onClick={() => void props.onSave()}>批量创建</Button></DialogClose>
-      </DialogFooter>
+      <DialogSaveFooter onSave={props.onSave} saveLabel="批量创建" />
     </DialogContent>
   )
 }
@@ -1724,6 +1853,8 @@ function RequirementDialog(props: {
     status: RequirementStatus
     priority: Priority
     color: string
+    startedAt: string
+    dueAt: string
   }
   onFormChange: (form: {
     id: string
@@ -1732,20 +1863,26 @@ function RequirementDialog(props: {
     status: RequirementStatus
     priority: Priority
     color: string
+    startedAt: string
+    dueAt: string
   }) => void
   onSave: () => Promise<void>
 }) {
+  const t = useT()
   return (
     <DialogContent className="sm:max-w-md">
       <DialogHeader>
-        <DialogTitle>{props.form.id ? "编辑需求" : "新建需求"}</DialogTitle>
-        <DialogDescription>需求表示模块或要做什么，不是具体执行项。</DialogDescription>
+        <DialogTitle>{props.form.id ? t("editRequirementTitle") : t("createRequirementTitle")}</DialogTitle>
+        <DialogDescription>{t("requirements")}</DialogDescription>
       </DialogHeader>
       <EntityForm form={props.form} statusText={REQUIREMENT_STATUS_TEXT} onFormChange={props.onFormChange} />
-      <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline">取消</Button></DialogClose>
-        <DialogClose asChild><Button type="button" onClick={() => void props.onSave()}>保存</Button></DialogClose>
-      </DialogFooter>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <DatePickerField id="requirement-started-at" label={t("formStartDate")} value={props.form.startedAt}
+          onChange={(startedAt) => props.onFormChange({ ...props.form, startedAt })} />
+        <DatePickerField id="requirement-due-at" label={t("formDueDate")} value={props.form.dueAt}
+          onChange={(dueAt) => props.onFormChange({ ...props.form, dueAt })} />
+      </div>
+      <DialogSaveFooter onSave={props.onSave} />
     </DialogContent>
   )
 }
@@ -1778,15 +1915,16 @@ function TaskDialog(props: {
   }) => void
   onSave: () => Promise<void>
 }) {
+  const t = useT()
   return (
     <DialogContent className="sm:max-w-md">
       <DialogHeader>
-        <DialogTitle>{props.form.id ? "编辑任务" : "新建任务"}</DialogTitle>
-        <DialogDescription>任务是真正的执行项，可选择归属需求。</DialogDescription>
+        <DialogTitle>{props.form.id ? t("editTaskTitle") : t("createTaskTitle")}</DialogTitle>
+        <DialogDescription>{t("tasks")}</DialogDescription>
       </DialogHeader>
       <EntityForm form={props.form} statusText={TASK_STATUS_TEXT} onFormChange={props.onFormChange} />
       <div className="space-y-2">
-        <Label>所属需求</Label>
+        <Label>{t("formRequirement")}</Label>
         <Select
           value={props.form.requirementId || ALL_FILTER_VALUE}
           onValueChange={(value) =>
@@ -1794,10 +1932,10 @@ function TaskDialog(props: {
           }
         >
           <SelectTrigger>
-            <SelectValue placeholder="无需求" />
+            <SelectValue placeholder={t("noRequirement")} />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={ALL_FILTER_VALUE}>无需求</SelectItem>
+            <SelectItem value={ALL_FILTER_VALUE}>{t("noRequirement")}</SelectItem>
             {props.requirements.map((requirement) => (
               <SelectItem key={requirement.id} value={requirement.id}>
                 {requirement.title}
@@ -1809,27 +1947,24 @@ function TaskDialog(props: {
       <div className="grid gap-3 md:grid-cols-3">
         <DatePickerField
           id="project-task-started-at"
-          label="开始日期"
+          label={t("formStartDate")}
           value={props.form.startedAt}
           onChange={(value) => props.onFormChange({ ...props.form, startedAt: value })}
         />
         <DatePickerField
           id="project-task-due-at"
-          label="计划结束"
+          label={t("formDueDate")}
           value={props.form.dueAt}
           onChange={(value) => props.onFormChange({ ...props.form, dueAt: value })}
         />
         <DatePickerField
           id="project-task-completed-at"
-          label="最终结束"
+          label={t("formCompletedDate")}
           value={props.form.completedAt}
           onChange={(value) => props.onFormChange({ ...props.form, completedAt: value })}
         />
       </div>
-      <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline">取消</Button></DialogClose>
-        <DialogClose asChild><Button type="button" onClick={() => void props.onSave()}>保存</Button></DialogClose>
-      </DialogFooter>
+      <DialogSaveFooter onSave={props.onSave} />
     </DialogContent>
   )
 }
@@ -1840,7 +1975,8 @@ function SimpleGantt(props: {
   tasks: TaskRecord[]
   onTaskTitleClick?: (task: TaskRecord) => void
 }) {
-  // 轻量甘特图：优先用项目和任务里的实际日期，缺失时回退到项目周期。
+  // 时间尺度只影响坐标网格，任务条始终使用完整的项目日期范围。
+  const [scale, setScale] = useState<"auto" | "day" | "week">("auto")
   const rows = props.requirements.map((requirement) => ({
     id: requirement.id,
     title: requirement.title,
@@ -1849,7 +1985,7 @@ function SimpleGantt(props: {
     items: props.tasks.filter((task) => task.requirementId === requirement.id),
   }))
 
-  const dateValues = rows.flatMap((row) => row.items.flatMap((task) => [task.startedAt, task.dueAt, task.completedAt])).filter(Boolean) as string[]
+  const dateValues = props.tasks.flatMap((task) => [task.startedAt, task.dueAt, task.completedAt]).filter(Boolean) as string[]
   if (props.project.startedAt) dateValues.push(props.project.startedAt)
   if (props.project.dueAt) dateValues.push(props.project.dueAt)
   if (props.project.completedAt) dateValues.push(props.project.completedAt)
@@ -1859,12 +1995,20 @@ function SimpleGantt(props: {
   const endDate = parseDate(sortedDates.at(-1) || props.project.dueAt || props.project.completedAt || todayISO())
   const safeEndDate = endDate < startDate ? startDate : endDate
   const totalDays = Math.max(1, Math.ceil((safeEndDate.getTime() - startDate.getTime()) / DAY_MS) + 1)
-  const dayColumns = Array.from({ length: Math.min(totalDays, 28) }, (_, index) => addDays(startDate, index))
+  const interval = scale === "day" ? 1 : scale === "week" ? 7 : totalDays > 84 ? 7 : 1
+  const dayColumns = Array.from({ length: Math.ceil(totalDays / interval) }, (_, index) => addDays(startDate, index * interval))
 
   return (
     <div className="space-y-4">
-      <div className="overflow-x-auto">
-        <div className="min-w-[760px] space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground">{formatDate(startDate.toISOString())} — {formatDate(safeEndDate.toISOString())}</span>
+        <Select value={scale} onValueChange={(value: typeof scale) => setScale(value)}>
+          <SelectTrigger aria-label="甘特图时间尺度" className="w-28"><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="auto">自动</SelectItem><SelectItem value="day">按天</SelectItem><SelectItem value="week">按周</SelectItem></SelectContent>
+        </Select>
+      </div>
+      <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="甘特图时间轴">
+        <div className="space-y-3" style={{ minWidth: Math.max(760, 220 + dayColumns.length * 40) }}>
           <div className="grid" style={{ gridTemplateColumns: `220px repeat(${dayColumns.length}, minmax(22px, 1fr))` }}>
             <div className="px-2 py-2 text-xs font-medium text-muted-foreground">需求 / 任务</div>
             {dayColumns.map((day) => (
@@ -1899,7 +2043,9 @@ function SimpleGantt(props: {
                     const startIndex = Math.max(0, Math.floor((safeStart.getTime() - startDate.getTime()) / DAY_MS))
                     const span = Math.max(1, Math.floor((safeEnd.getTime() - safeStart.getTime()) / DAY_MS) + 1)
                     const done = ganttTask.isCompleted === 1 || ganttTask.status === "done"
-                    const progressWidth = done ? 100 : Math.max(15, Math.min(100, Math.round((span / dayColumns.length) * 100)))
+                    // 使用实际起点和时长，条形宽度不表示完成百分比。
+                    const left = (startIndex / totalDays) * 100
+                    const width = Math.min(100 - left, (span / totalDays) * 100)
                     return (
                       <div key={ganttTask.id} className="rounded-lg border border-border/70 bg-background/80 p-3 shadow-none dark:bg-background/60">
                         <div className="flex items-start justify-between gap-3">
@@ -1934,7 +2080,8 @@ function SimpleGantt(props: {
                           <div
                             className="h-full rounded-full"
                             style={{
-                              width: `${progressWidth}%`,
+                              marginLeft: `${left}%`,
+                              width: `${width}%`,
                               backgroundColor: done ? "#8CC9A1" : row.color,
                             }}
                           />
@@ -1965,19 +2112,20 @@ function EntityForm<TStatus extends string, TForm extends EntityFormState<TStatu
   statusText: Record<TStatus, string>
   onFormChange: (form: TForm) => void
 }) {
+  const t = useT()
   return (
     <div className="space-y-4 py-2">
       <div className="space-y-2">
-        <Label>标题</Label>
+        <Label>{t("formTitle")}</Label>
         <Input value={props.form.title} onChange={(event) => props.onFormChange({ ...props.form, title: event.target.value })} />
       </div>
       <div className="space-y-2">
-        <Label>描述</Label>
+        <Label>{t("formDescription")}</Label>
         <Input value={props.form.description} onChange={(event) => props.onFormChange({ ...props.form, description: event.target.value })} />
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-2">
-          <Label>状态</Label>
+          <Label>{t("formStatus")}</Label>
           <Select
             value={props.form.status}
             onValueChange={(value) => props.onFormChange({ ...props.form, status: value as TStatus })}
@@ -1995,7 +2143,7 @@ function EntityForm<TStatus extends string, TForm extends EntityFormState<TStatu
           </Select>
         </div>
         <div className="space-y-2">
-          <Label>优先级</Label>
+          <Label>{t("formPriority")}</Label>
           <Select
             value={props.form.priority}
             onValueChange={(value) => props.onFormChange({ ...props.form, priority: value as Priority })}
@@ -2015,12 +2163,16 @@ function EntityForm<TStatus extends string, TForm extends EntityFormState<TStatu
       </div>
       <div className="space-y-2">
         <Label>颜色</Label>
-        <div className="flex gap-2">
+        {/* 默认色用于同步显式清除，避免编辑时恢复成色板第一项。 */}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" aria-pressed={!props.form.color}
+            onClick={() => props.onFormChange({ ...props.form, color: "" })}>默认</Button>
           {COLOR_OPTIONS.map((color) => (
             <button
               key={color}
               type="button"
               aria-label={`选择颜色 ${color}`}
+              aria-pressed={props.form.color === color}
               onClick={() => props.onFormChange({ ...props.form, color })}
               className={props.form.color === color ? "size-7 rounded-full border-2 border-slate-400 dark:border-slate-500" : "size-7 rounded-full border border-border dark:border-border/70"}
               style={{ backgroundColor: color }}
@@ -2035,11 +2187,14 @@ function EntityForm<TStatus extends string, TForm extends EntityFormState<TStatu
 const DAY_MS = 24 * 60 * 60 * 1000
 
 function parseDate(value: string) {
-  return new Date(`${value}T00:00:00`)
+  return new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00` : value)
 }
 
 function addDays(date: Date, offset: number) {
-  return new Date(date.getTime() + offset * DAY_MS)
+  // 在本地日历上加天，避免夏令时切换时跨错日期。
+  const next = new Date(date)
+  next.setDate(next.getDate() + offset)
+  return next
 }
 
 function todayISO() {

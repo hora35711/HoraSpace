@@ -50,6 +50,8 @@ import {
   saveProjectsDetailSnapshot,
   saveProjectsListSnapshot,
 } from "@/lib/projects-navigation-state"
+import { useT } from "@/lib/app-language"
+import { formatDate, getDateRangeError } from "@/lib/format-date"
 import { ShimmerBlock } from "@/components/ui/shimmer"
 import {
   getPriorityToneClassName,
@@ -91,11 +93,16 @@ function addDaysLocal(date: Date, days: number) {
 }
 
 export default function ProjectsPage() {
+  const t = useT()
   const router = useRouter()
   const [projects, setProjects] = useState<ProjectRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null)
+  // 弹窗受控开关与内部错误：校验/保存失败时保持弹窗打开。
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false)
+  const [projectFormError, setProjectFormError] = useState<string | null>(null)
+  const [projectSaving, setProjectSaving] = useState(false)
   const [viewMode, setViewMode] = useState<ProjectsViewMode>("list")
   const [form, setForm] = useState({
     title: "",
@@ -164,6 +171,7 @@ export default function ProjectsPage() {
   const openCreateDialog = () => {
     const { startedAt, dueAt } = createDefaultProjectDates()
     setEditingProject(null)
+    setProjectFormError(null)
     setForm({
       title: "",
       description: "",
@@ -178,12 +186,13 @@ export default function ProjectsPage() {
 
   const openEditDialog = (project: ProjectRecord) => {
     setEditingProject(project)
+    setProjectFormError(null)
     setForm({
       title: project.title,
       description: project.description || "",
       status: project.status,
       priority: project.priority,
-      color: project.color || COLOR_OPTIONS[0],
+      color: project.color || "",
       startedAt: project.startedAt || "",
       dueAt: project.dueAt || "",
       completedAt: project.completedAt || "",
@@ -191,9 +200,19 @@ export default function ProjectsPage() {
   }
 
   const handleSaveProject = async () => {
+    const dateError = getDateRangeError(form)
+    if (dateError) {
+      setProjectFormError(dateError)
+      return
+    }
     const title = form.title.trim()
-    if (!title) return
+    if (!title) {
+      setProjectFormError("请填写项目名称")
+      return
+    }
 
+    setProjectFormError(null)
+    setProjectSaving(true)
     try {
       setError(null)
       if (editingProject) {
@@ -203,7 +222,7 @@ export default function ProjectsPage() {
           description: form.description.trim() || null,
           status: form.status,
           priority: form.priority,
-          color: form.color,
+          color: form.color || null,
           startedAt: form.startedAt || null,
           dueAt: form.dueAt || null,
           completedAt: form.completedAt || null,
@@ -214,15 +233,20 @@ export default function ProjectsPage() {
           description: form.description.trim() || undefined,
           status: form.status,
           priority: form.priority,
-          color: form.color,
+          color: form.color || null,
           startedAt: form.startedAt || undefined,
           dueAt: form.dueAt || undefined,
           completedAt: form.completedAt || undefined,
         })
       }
       await refreshProjects()
+      // 保存成功才关闭弹窗。
+      setProjectDialogOpen(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存项目失败")
+      // 弹窗保持打开并在内部展示错误，用户输入不丢失。
+      setProjectFormError(err instanceof Error ? err.message : "保存项目失败")
+    } finally {
+      setProjectSaving(false)
     }
   }
 
@@ -236,6 +260,17 @@ export default function ProjectsPage() {
     }
   }
 
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (url.searchParams.get("create") !== "1") return
+    url.searchParams.delete("create")
+    window.history.replaceState(null, "", url)
+    openCreateDialog()
+    setProjectDialogOpen(true)
+    // 创建入口只在首次进入页面时消费。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const handleMoveProject = async (projectId: string, direction: -1 | 1) => {
     const index = sortedProjects.findIndex((project) => project.id === projectId)
     const nextIndex = index + direction
@@ -246,7 +281,7 @@ export default function ProjectsPage() {
     nextProjects.splice(nextIndex, 0, project)
 
     try {
-      setProjects(nextProjects.map((item, sortOrder) => ({ ...item, sortOrder })))
+      // 等待落盘后刷新，写入失败时保留原有顺序。
       await reorderProjects({ items: nextProjects.map((item, sortOrder) => ({ id: item.id, sortOrder })) })
       await refreshProjects()
     } catch (err) {
@@ -259,37 +294,45 @@ export default function ProjectsPage() {
       <header className="mb-6 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-2xl font-semibold tracking-tight">我的项目</h1>
+            <h1 className="text-2xl font-semibold tracking-tight">{t("myProjects")}</h1>
             {/* 视图切换只改变展示方式，不影响项目数据本身。 */}
             <div className="flex items-center gap-2">
               <Label className="text-xs text-muted-foreground" htmlFor="projects-view-mode">
-                视图
+                {t("viewMode")}
               </Label>
               <Select value={viewMode} onValueChange={(value) => setViewMode(value as ProjectsViewMode)}>
                 <SelectTrigger id="projects-view-mode" className="w-32">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="list">列表</SelectItem>
-                  <SelectItem value="cards">卡片</SelectItem>
-                  <SelectItem value="gantt">甘特</SelectItem>
+                  <SelectItem value="list">{t("list")}</SelectItem>
+                  <SelectItem value="cards">{t("cards")}</SelectItem>
+                  <SelectItem value="gantt">{t("gantt")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">Project 是需求和任务的项目容器。</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t("projectsSubtitle")}</p>
         </div>
 
-        <Dialog>
+        <Dialog
+          open={projectDialogOpen}
+          onOpenChange={(open) => {
+            setProjectDialogOpen(open)
+            if (!open) setProjectFormError(null)
+          }}
+        >
           <DialogTrigger asChild>
             <Button type="button" onClick={openCreateDialog}>
               <Plus className="size-4" />
-              新建项目
+              {t("newProject")}
             </Button>
           </DialogTrigger>
           <ProjectDialog
             form={form}
             editing={Boolean(editingProject)}
+            error={projectFormError}
+            saving={projectSaving}
             onFormChange={setForm}
             onSave={handleSaveProject}
           />
@@ -313,13 +356,12 @@ export default function ProjectsPage() {
           </div>
         </section>
       ) : viewMode === "list" ? (
-        <section className="overflow-hidden rounded-xl border bg-card shadow-sm">
-          <div className="grid grid-cols-[1.4fr_0.8fr_0.8fr_0.6fr_0.5fr_1fr_0.9fr] border-b bg-muted/50 px-4 py-2 text-xs font-medium text-muted-foreground">
+        <section className="hora-project-table overflow-x-auto rounded-xl border bg-card shadow-sm">
+          <div className="hora-project-table-header grid grid-cols-[1.4fr_0.8fr_0.8fr_0.6fr_1fr_0.9fr] border-b bg-muted/50 px-4 py-2 text-xs font-medium text-muted-foreground">
             <span>项目名称</span>
             <span>状态</span>
             <span>优先级</span>
             <span>颜色</span>
-            <span>排序</span>
             <span>更新时间</span>
             <span className="text-right">操作</span>
           </div>
@@ -327,7 +369,7 @@ export default function ProjectsPage() {
           {sortedProjects.map((project, index) => (
             <article
               key={project.id}
-              className="grid grid-cols-[1.4fr_0.8fr_0.8fr_0.6fr_0.5fr_1fr_0.9fr] items-center border-b px-4 py-3 text-sm last:border-b-0"
+              className="hora-project-table-row grid grid-cols-[1.4fr_0.8fr_0.8fr_0.6fr_1fr_0.9fr] items-center border-b px-4 py-3 text-sm last:border-b-0"
             >
               <Link
                 href={getProjectHref(project.id, viewMode)}
@@ -351,16 +393,21 @@ export default function ProjectsPage() {
                   style={{ backgroundColor: project.color || "#8AA8E8" }}
                 />
               </span>
-              <span>{project.sortOrder}</span>
-              <span className="text-xs text-muted-foreground">{project.updatedAt?.slice(0, 10)}</span>
+              <span className="text-xs text-muted-foreground">{formatDate(project.updatedAt)}</span>
               <div className="flex justify-end gap-1">
-                <Button type="button" size="icon-sm" variant="outline" disabled={index === 0} onClick={() => void handleMoveProject(project.id, -1)}>
+                <Button type="button" size="icon-sm" variant="outline" aria-label={`上移 ${project.title}`} disabled={index === 0} onClick={() => void handleMoveProject(project.id, -1)}>
                   <ArrowUp className="size-3.5" />
                 </Button>
-                <Button type="button" size="icon-sm" variant="outline" disabled={index === sortedProjects.length - 1} onClick={() => void handleMoveProject(project.id, 1)}>
+                <Button type="button" size="icon-sm" variant="outline" aria-label={`下移 ${project.title}`} disabled={index === sortedProjects.length - 1} onClick={() => void handleMoveProject(project.id, 1)}>
                   <ArrowDown className="size-3.5" />
                 </Button>
-                <Dialog>
+                <Dialog
+                  open={projectDialogOpen}
+                  onOpenChange={(open) => {
+                    setProjectDialogOpen(open)
+                    if (!open) setProjectFormError(null)
+                  }}
+                >
                   <DialogTrigger asChild>
                     <Button type="button" size="icon-sm" variant="outline" onClick={() => openEditDialog(project)}>
                       <Pencil className="size-3.5" />
@@ -369,6 +416,8 @@ export default function ProjectsPage() {
                   <ProjectDialog
                     form={form}
                     editing
+                    error={projectFormError}
+                    saving={projectSaving}
                     onFormChange={setForm}
                     onSave={handleSaveProject}
                   />
@@ -388,7 +437,7 @@ export default function ProjectsPage() {
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                       <AlertDialogCancel>取消</AlertDialogCancel>
-                      <AlertDialogAction onClick={() => void handleDeleteProject(project.id)}>确认删除</AlertDialogAction>
+                      <AlertDialogAction variant="destructive" onClick={() => void handleDeleteProject(project.id)}>确认删除</AlertDialogAction>
                     </AlertDialogFooter>
                   </AlertDialogContent>
                 </AlertDialog>
@@ -471,7 +520,7 @@ export default function ProjectsPage() {
             <EmptyMedia variant="icon">
               <Plus className="size-4" />
             </EmptyMedia>
-            <EmptyTitle>暂无项目</EmptyTitle>
+            <EmptyTitle>{t("noProjects")}</EmptyTitle>
             <EmptyDescription>先创建一个项目，再进入对应的需求和任务。</EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="text-muted-foreground">
@@ -495,6 +544,8 @@ function ProjectDialog(props: {
     completedAt: string
   }
   editing: boolean
+  error: string | null
+  saving: boolean
   onFormChange: (form: {
     title: string
     description: string
@@ -507,18 +558,19 @@ function ProjectDialog(props: {
   }) => void
   onSave: () => Promise<void>
 }) {
-  const { form, editing, onFormChange, onSave } = props
+  const { form, editing, error, saving, onFormChange, onSave } = props
+  const t = useT()
 
   return (
     <DialogContent className="sm:max-w-md">
       <DialogHeader>
-        <DialogTitle>{editing ? "编辑项目" : "新建项目"}</DialogTitle>
-        <DialogDescription>维护项目的基础信息和列表展示字段。</DialogDescription>
+        <DialogTitle>{editing ? t("editProjectTitle") : t("createProjectTitle")}</DialogTitle>
+        <DialogDescription>{t("projectsSubtitle")}</DialogDescription>
       </DialogHeader>
 
       <div className="space-y-4 py-2">
         <div className="space-y-2">
-          <Label htmlFor="project-title">项目名称</Label>
+          <Label htmlFor="project-title">{t("projectName")}</Label>
           <Input
             id="project-title"
             value={form.title}
@@ -527,7 +579,7 @@ function ProjectDialog(props: {
           />
         </div>
         <div className="space-y-2">
-          <Label htmlFor="project-description">描述</Label>
+          <Label htmlFor="project-description">{t("formDescription")}</Label>
           <Input
             id="project-description"
             value={form.description}
@@ -537,7 +589,7 @@ function ProjectDialog(props: {
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-2">
-            <Label>状态</Label>
+            <Label>{t("formStatus")}</Label>
             <Select value={form.status} onValueChange={(value) => onFormChange({ ...form, status: value as ProjectStatus })}>
               <SelectTrigger>
                 <SelectValue />
@@ -552,7 +604,7 @@ function ProjectDialog(props: {
             </Select>
           </div>
           <div className="space-y-2">
-            <Label>优先级</Label>
+            <Label>{t("formPriority")}</Label>
             <Select value={form.priority} onValueChange={(value) => onFormChange({ ...form, priority: value as Priority })}>
               <SelectTrigger>
                 <SelectValue />
@@ -588,13 +640,17 @@ function ProjectDialog(props: {
           />
         </div>
         <div className="space-y-2">
-          <Label>颜色</Label>
-          <div className="flex gap-2">
+          <Label>{t("color")}</Label>
+          {/* 默认色作为明确清除，和手机的默认选项一致。 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" aria-pressed={!form.color}
+              onClick={() => onFormChange({ ...form, color: "" })}>默认</Button>
             {COLOR_OPTIONS.map((color) => (
               <button
                 key={color}
                 type="button"
                 aria-label={`选择颜色 ${color}`}
+                aria-pressed={form.color === color}
                 onClick={() => onFormChange({ ...form, color })}
                 className={form.color === color ? "size-7 rounded-full border-2 border-slate-400 dark:border-slate-500" : "size-7 rounded-full border border-border dark:border-border/70"}
                 style={{ backgroundColor: color }}
@@ -604,13 +660,18 @@ function ProjectDialog(props: {
         </div>
       </div>
 
+      {error ? (
+        <p className="text-sm text-destructive dark:text-red-400">{error}</p>
+      ) : null}
+
       <DialogFooter>
         <DialogClose asChild>
           <Button type="button" variant="outline">取消</Button>
         </DialogClose>
-        <DialogClose asChild>
-          <Button type="button" onClick={() => void onSave()}>保存</Button>
-        </DialogClose>
+        {/* 提交按钮不能包在 DialogClose 里：校验/保存失败时弹窗必须保持打开，用户输入不丢失。 */}
+        <Button type="button" disabled={saving} onClick={() => void onSave()}>
+          {saving ? "保存中…" : "保存"}
+        </Button>
       </DialogFooter>
     </DialogContent>
   )
@@ -620,16 +681,27 @@ function ProjectGantt(props: {
   projects: ProjectRecord[]
 }) {
   // 轻量项目甘特图：按项目自身日期区间生成条形时间轴，缺省时用更新时间做占位。
-  const dates = props.projects.flatMap((project) => [project.startedAt, project.dueAt, project.completedAt]).filter(Boolean) as string[]
+  const [scale, setScale] = useState<"auto" | "day" | "week">("auto")
+  // 项目列表顺序可以手动调整，日期范围独立按自然日排序。
+  const dates = (props.projects.flatMap((project) => [project.startedAt, project.dueAt, project.completedAt]).filter(Boolean) as string[]).sort()
   const startDate = parseDate(dates[0] || todayISO())
   const endDate = parseDate(dates.at(-1) || todayISO())
   const safeEndDate = endDate < startDate ? startDate : endDate
   const totalDays = Math.max(1, Math.ceil((safeEndDate.getTime() - startDate.getTime()) / DAY_MS) + 1)
-  const dayColumns = Array.from({ length: Math.min(totalDays, 28) }, (_, index) => addDays(startDate, index))
+  const interval = scale === "day" ? 1 : scale === "week" ? 7 : totalDays > 84 ? 7 : 1
+  const dayColumns = Array.from({ length: Math.ceil(totalDays / interval) }, (_, index) => addDays(startDate, index * interval))
 
   return (
-    <div className="space-y-3 overflow-x-auto">
-      <div className="min-w-[820px]">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground">{formatDate(startDate.toISOString())} — {formatDate(safeEndDate.toISOString())}</span>
+        <Select value={scale} onValueChange={(value: typeof scale) => setScale(value)}>
+          <SelectTrigger aria-label="项目甘特图时间尺度" className="w-28"><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="auto">自动</SelectItem><SelectItem value="day">按天</SelectItem><SelectItem value="week">按周</SelectItem></SelectContent>
+        </Select>
+      </div>
+      <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="项目时间轴">
+      <div style={{ minWidth: Math.max(820, 240 + dayColumns.length * 40) }}>
         <div className="grid" style={{ gridTemplateColumns: `240px repeat(${dayColumns.length}, minmax(22px, 1fr))` }}>
           <div className="px-2 py-2 text-xs font-medium text-muted-foreground">项目</div>
           {dayColumns.map((day) => (
@@ -647,6 +719,8 @@ function ProjectGantt(props: {
             const safeEnd = end < safeStart ? safeStart : end
             const startIndex = Math.max(0, Math.floor((safeStart.getTime() - startDate.getTime()) / DAY_MS))
             const span = Math.max(1, Math.floor((safeEnd.getTime() - safeStart.getTime()) / DAY_MS) + 1)
+            const startColumn = Math.floor(startIndex / interval)
+            const endColumn = Math.ceil((startIndex + span) / interval)
             return (
               <Link
                 key={project.id}
@@ -667,9 +741,9 @@ function ProjectGantt(props: {
                 </div>
                 <div className="relative col-span-full grid" style={{ gridTemplateColumns: `240px repeat(${dayColumns.length}, minmax(22px, 1fr))` }}>
                   <div
-                    className="col-start-2 row-start-1 my-1.5 h-7 rounded-lg px-2 py-1 text-xs text-white/90 shadow-sm dark:text-white/85"
+                    className="col-start-2 row-start-1 my-1.5 h-7 rounded-lg px-2 py-1 text-xs text-slate-900/90 shadow-sm dark:text-slate-950/90"
                     style={{
-                      gridColumn: `${startIndex + 2} / span ${Math.min(span, dayColumns.length - startIndex)}`,
+                      gridColumn: `${startColumn + 2} / span ${Math.max(1, Math.min(endColumn, dayColumns.length) - startColumn)}`,
                       backgroundColor: project.color || "#8AA8E8",
                     }}
                   >
@@ -680,6 +754,7 @@ function ProjectGantt(props: {
             )
           })}
         </div>
+      </div>
       </div>
     </div>
   )
@@ -694,11 +769,14 @@ function getProjectHref(projectId: string, viewMode: ProjectsViewMode) {
 const DAY_MS = 24 * 60 * 60 * 1000
 
 function parseDate(value: string) {
-  return new Date(`${value}T00:00:00`)
+  return new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00` : value)
 }
 
 function addDays(date: Date, offset: number) {
-  return new Date(date.getTime() + offset * DAY_MS)
+  // 在本地日历上加天，避免夏令时切换时跨错日期。
+  const next = new Date(date)
+  next.setDate(next.getDate() + offset)
+  return next
 }
 
 function todayISO() {

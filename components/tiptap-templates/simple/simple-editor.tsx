@@ -2,12 +2,13 @@
 
 // SimpleEditor：基于 Tiptap 官方 simple template，支持外部内容接入与保存回调。
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react"
 import {
   EditorContent,
   EditorContext,
   ReactNodeViewRenderer,
   useCurrentEditor,
+  useEditorState,
   useEditor,
 } from "@tiptap/react"
 import { CodeBlockLowlight } from "@tiptap/extension-code-block-lowlight"
@@ -18,7 +19,6 @@ import { Markdown } from "@tiptap/markdown"
 import { StarterKit } from "@tiptap/starter-kit"
 import { Image } from "@tiptap/extension-image"
 import { TaskItem, TaskList } from "@tiptap/extension-list"
-import { TextAlign } from "@tiptap/extension-text-align"
 import { Typography } from "@tiptap/extension-typography"
 import { Highlight } from "@tiptap/extension-highlight"
 import { Subscript } from "@tiptap/extension-subscript"
@@ -58,17 +58,11 @@ import { ListDropdownMenu } from "@/components/tiptap-ui/list-dropdown-menu"
 import { BlockquoteButton } from "@/components/tiptap-ui/blockquote-button"
 import { CodeBlockButton } from "@/components/tiptap-ui/code-block-button"
 import {
-  ColorHighlightPopover,
-  ColorHighlightPopoverContent,
-  ColorHighlightPopoverButton,
-} from "@/components/tiptap-ui/color-highlight-popover"
-import {
   LinkPopover,
   LinkContent,
   LinkButton,
 } from "@/components/tiptap-ui/link-popover"
 import { MarkButton } from "@/components/tiptap-ui/mark-button"
-import { TextAlignButton } from "@/components/tiptap-ui/text-align-button"
 import { UndoRedoButton } from "@/components/tiptap-ui/undo-redo-button"
 
 // --- Icons ---
@@ -87,7 +81,7 @@ import { useCursorVisibility } from "@/hooks/use-cursor-visibility"
 import { ThemeToggle } from "@/components/tiptap-templates/simple/theme-toggle"
 
 // --- Lib ---
-import { handleImageUpload, MAX_FILE_SIZE } from "@/lib/tiptap-utils"
+import { handleImageUpload, MAX_FILE_SIZE, resolveImageSrcForDisplay } from "@/lib/tiptap-utils"
 import { useT } from "@/lib/app-language"
 import { cn } from "@/lib/utils"
 import { Button as UiButton } from "@/components/ui/button"
@@ -110,15 +104,46 @@ type SimpleEditorProps = {
   contentKey?: string
   initialMarkdown?: string
   onMarkdownChange?: (markdown: string) => void
+  // 内容一旦修改立即回调（不序列化，仅用于置脏标记），保存入口会通过 flushMarkdown 拿到最新 Markdown。
+  onDirtyChange?: () => void
   onSave?: () => void
   typewriterMode?: boolean
   focusMode?: boolean
+  // 图片上传时读取当前笔记 ID（用于计算相对路径）。
+  getUploadNoteId?: () => string | null
+  // 当前笔记所在目录（相对 vault），用于把图片相对路径解析为显示地址。
+  assetBaseDir?: string | null
+}
+
+// 暴露给父页面的命令式句柄：保存前同步取最新序列化结果。
+export type SimpleEditorHandle = {
+  flushMarkdown: () => string
 }
 
 type EditorStats = {
   characters: number
   words: number
 }
+
+// 当前笔记目录（相对 vault）：图片相对路径按它解析成 hora-asset:// 显示地址。
+// NodeView 在渲染时创建，模块级变量由组件 effect 实时同步。
+let currentAssetBaseDir: string | null = null
+
+// 图片节点：Markdown 中存相对路径（Obsidian 兼容），显示时解析为本地资产协议地址。
+const HoraImage = Image.extend({
+  addNodeView() {
+    return ({ node }) => {
+      const dom = document.createElement("img")
+      const src = String(node.attrs.src || "")
+      dom.src = resolveImageSrcForDisplay(src, currentAssetBaseDir)
+      dom.setAttribute("alt", String(node.attrs.alt || ""))
+      dom.className = "hora-editor-image"
+      dom.style.maxWidth = "100%"
+      dom.style.borderRadius = "8px"
+      return { dom }
+    }
+  },
+})
 
 type MathEditorTarget = {
   latex: string
@@ -128,6 +153,14 @@ type MathEditorTarget = {
 
 const lowlight = createLowlight(common)
 
+// 按代码内容中最长的反引号串选择围栏长度：
+// 代码里出现单独一行 ``` 时用 4 个反引号包裹，避免序列化后提前闭合围栏吞掉后续正文。
+function renderFencedCode(language: string, content: string): string {
+  const maxRun = Math.max(0, ...Array.from(content.matchAll(/`+/g), (match) => match[0].length))
+  const fence = "`".repeat(Math.max(3, maxRun + 1))
+  return `${fence}${language}\n${content}\n${fence}`
+}
+
 // 扩展 Lowlight 代码块：普通代码继续高亮，Mermaid 使用 React 节点视图渲染图形。
 const HoraCodeBlock = CodeBlockLowlight.extend({
   addNodeView() {
@@ -135,6 +168,12 @@ const HoraCodeBlock = CodeBlockLowlight.extend({
       // 光标进入代码内容时同步 selected，Mermaid 才展开其源码编辑区。
       selectedOnTextSelection: true,
     })
+  },
+  // 覆盖默认的固定 ``` 序列化，围栏长度随内容自适应。
+  renderMarkdown: (node, helpers) => {
+    const language = String(node.attrs?.language || "")
+    const content = node.content ? helpers.renderChildren(node.content) : ""
+    return renderFencedCode(language, content)
   },
 })
 
@@ -148,14 +187,15 @@ function getEditorStats(editor: ReturnType<typeof useEditor>): EditorStats {
 
 // Tiptap 暂未内建脚注节点，会把普通文本中的 [^id] 转义；仅在代码围栏外恢复其 Markdown 语义。
 function normalizeSerializedMarkdown(markdown: string) {
-  let activeFence: "```" | "~~~" | null = null
+  let activeFence: string | null = null
 
   return markdown
     .split(/\r?\n/)
     .map((line) => {
-      const fenceMatch = /^\s*(```|~~~)/.exec(line)
+      // 围栏跟踪同时记录字符与长度：4 反引号围栏内的 3 反引号行不会被误判成闭合。
+      const fenceMatch = /^\s*((```+|~~~+))/.exec(line)
       if (fenceMatch) {
-        const fence = fenceMatch[1] as "```" | "~~~"
+        const fence = fenceMatch[1]
         activeFence = activeFence === fence ? null : activeFence ?? fence
         return line
       }
@@ -184,10 +224,31 @@ function scrollEditorCursorToCenter(editor: ReturnType<typeof useEditor> | null)
   })
 }
 
+// 默认色高亮开关：代替多彩高亮弹窗，保证看到的效果与保存到 Markdown 的效果一致。
+const HighlightToggleButton = () => {
+  const { editor } = useCurrentEditor()
+  const active = Boolean(editor?.isActive("highlight"))
+
+  return (
+    <Button
+      variant={active ? "primary" : "ghost"}
+      tooltip="高亮"
+      onClick={() => {
+        if (!editor) return
+        editor.chain().focus().toggleHighlight().run()
+      }}
+      disabled={!editor?.can().toggleHighlight()}
+    >
+      <HighlighterIcon className="tiptap-button-icon" />
+    </Button>
+  )
+}
+
 const TableToolbarContent = () => {
   const { editor } = useCurrentEditor()
   const t = useT()
-  const isInTable = Boolean(editor?.isActive("table"))
+  // 光标移进或移出表格时重新计算按钮状态。
+  const isInTable = useEditorState({ editor, selector: ({ editor }) => Boolean(editor?.isActive("table")) })
 
   return (
     <ToolbarGroup>
@@ -284,10 +345,13 @@ const MainToolbarContent = ({
         <MarkButton type="strike" />
         <MarkButton type="code" />
         <MarkButton type="underline" />
+        {/* 高亮仅保留默认色（多彩高亮无法写入 Markdown，保存后会丢失颜色）。 */}
         {!isMobile ? (
-          <ColorHighlightPopover />
+          <HighlightToggleButton />
         ) : (
-          <ColorHighlightPopoverButton onClick={onHighlighterClick} />
+          <Button variant="ghost" onClick={onHighlighterClick} tooltip="高亮">
+            <HighlighterIcon className="tiptap-button-icon" />
+          </Button>
         )}
         {!isMobile ? <LinkPopover /> : <LinkButton onClick={onLinkClick} />}
       </ToolbarGroup>
@@ -301,14 +365,7 @@ const MainToolbarContent = ({
 
       <ToolbarSeparator />
 
-      <ToolbarGroup>
-        <TextAlignButton align="left" />
-        <TextAlignButton align="center" />
-        <TextAlignButton align="right" />
-        <TextAlignButton align="justify" />
-      </ToolbarGroup>
-
-      <ToolbarSeparator />
+      {/* 对齐格式无法写入 Markdown，保存后会丢失，因此不提供对齐按钮。 */}
 
       <MathToolbarContent />
 
@@ -356,21 +413,27 @@ const MobileToolbarContent = ({
     <ToolbarSeparator />
 
     {type === "highlighter" ? (
-      <ColorHighlightPopoverContent />
+      <HighlightToggleButton />
     ) : (
       <LinkContent />
     )}
   </>
 )
 
-export function SimpleEditor({
-  contentKey,
-  initialMarkdown,
-  onMarkdownChange,
-  onSave,
-  typewriterMode = false,
-  focusMode = false,
-}: SimpleEditorProps) {
+export const SimpleEditor = forwardRef<SimpleEditorHandle, SimpleEditorProps>(function SimpleEditor(
+  {
+    contentKey,
+    initialMarkdown,
+    onMarkdownChange,
+    onDirtyChange,
+    onSave,
+    typewriterMode = false,
+    focusMode = false,
+    getUploadNoteId,
+    assetBaseDir,
+  }: SimpleEditorProps,
+  ref,
+) {
   const isMobile = useIsBreakpoint()
   const t = useT()
   const { height } = useWindowSize()
@@ -383,11 +446,45 @@ export function SimpleEditor({
   const [toolbarHeight, setToolbarHeight] = useState(0)
   const toolbarRef = useRef<HTMLDivElement>(null)
   const typewriterModeRef = useRef(typewriterMode)
+  // 编辑器实例引用：粘贴/拖拽图片时异步回调需要访问最新实例。
+  const editorRef = useRef<ReturnType<typeof useEditor>>(null)
+  // 防抖序列化定时器：输入停止 250ms 后才做整篇 Markdown 序列化与字数统计。
+  const markdownSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 上传时读取当前笔记 ID，避免闭包拿到过期值。
+  const getUploadNoteIdRef = useRef(getUploadNoteId)
   // useEditor 已使用首次内容创建文档，先记录它可避免挂载 effect 再 setContent 并触发 React flushSync 警告。
   const lastAppliedContentRef = useRef<{ key?: string; content?: string }>({
     key: contentKey,
     content: initialMarkdown,
   })
+
+  // 同步图片显示用的笔记目录与上传 ID 读取函数。
+  useEffect(() => {
+    currentAssetBaseDir = assetBaseDir ?? null
+    getUploadNoteIdRef.current = getUploadNoteId
+  }, [assetBaseDir, getUploadNoteId])
+
+  // 统一上传入口：真实写入空间 attachments 目录，返回相对路径存入 Markdown。
+  const uploadImageFile = useCallback(
+    (
+      file: File,
+      onProgress?: (event: { progress: number }) => void,
+      abortSignal?: AbortSignal
+    ) => handleImageUpload(file, onProgress, abortSignal, getUploadNoteIdRef.current?.() ?? null),
+    []
+  )
+
+  // 粘贴/拖拽图片：按顺序插入到当前光标处，失败保留已有内容并打印错误。
+  const insertImageFiles = useCallback(async (files: File[]) => {
+    for (const file of files) {
+      try {
+        const src = await uploadImageFile(file)
+        editorRef.current?.chain().focus().setImage({ src, alt: file.name }).run()
+      } catch (error) {
+        console.error("粘贴/拖拽图片失败:", error)
+      }
+    }
+  }, [uploadImageFile])
 
   const setToolbarNode = useCallback((node: HTMLDivElement | null) => {
     // 工具栏高度只在挂载后读取，避免渲染阶段直接访问 ref 影响 React Compiler。
@@ -419,6 +516,25 @@ export function SimpleEditor({
         }
         return false
       },
+      handlePaste: (_view, event) => {
+        // 截图/复制图片粘贴：读取剪贴板图片文件，落盘后按顺序插入。
+        const files = Array.from(event.clipboardData?.files ?? [])
+        const imageFiles = files.filter((file) => file.type.startsWith("image/"))
+        if (imageFiles.length === 0) return false
+        event.preventDefault()
+        void insertImageFiles(imageFiles)
+        return true
+      },
+      handleDrop: (_view, event, _slice, moved) => {
+        // 从文件管理器拖入图片：拦截默认文件拖放行为，避免应用窗口被导航走。
+        if (moved) return false
+        const files = Array.from(event.dataTransfer?.files ?? [])
+        const imageFiles = files.filter((file) => file.type.startsWith("image/"))
+        if (imageFiles.length === 0) return false
+        event.preventDefault()
+        void insertImageFiles(imageFiles)
+        return true
+      },
     },
     extensions: [
       StarterKit.configure({
@@ -435,7 +551,8 @@ export function SimpleEditor({
       }),
       Markdown.configure({
         // GFM 让任务列表、表格、删除线和围栏代码块直接通过 Tiptap JSON 往返。
-        markedOptions: { gfm: true, breaks: true },
+        // 普通软换行保留为 Markdown 段内文本，只有显式换行转换为硬换行。
+        markedOptions: { gfm: true, breaks: false },
       }),
       Mathematics.configure({
         katexOptions: {
@@ -460,11 +577,11 @@ export function SimpleEditor({
         },
       }),
       HorizontalRule,
-      TextAlign.configure({ types: ["heading", "paragraph"] }),
       TaskList,
       TaskItem.configure({ nested: true }),
-      Highlight.configure({ multicolor: true }),
-      Image,
+      // 高亮只保留默认色：多彩高亮序列化为 Markdown 时会丢失颜色信息，用户看到的效果与保存结果不一致。
+      Highlight,
+      HoraImage,
       Typography,
       Superscript,
       Subscript,
@@ -487,7 +604,7 @@ export function SimpleEditor({
         accept: "image/*",
         maxSize: MAX_FILE_SIZE,
         limit: 3,
-        upload: handleImageUpload,
+        upload: uploadImageFile,
         onError: (error) => console.error("Upload failed:", error),
       }),
     ],
@@ -499,9 +616,15 @@ export function SimpleEditor({
       setEditorStats(getEditorStats(nextEditor))
     },
     onUpdate: ({ editor: nextEditor }) => {
-      // 原生序列化为 Markdown，页面保存时不再依赖 HTML -> Markdown 二次转换。
-      onMarkdownChange?.(normalizeSerializedMarkdown(nextEditor.getMarkdown()))
-      setEditorStats(getEditorStats(nextEditor))
+      // 每次按键不再同步执行整篇 Markdown 序列化与全文统计：
+      // 立即置脏，序列化/字数统计防抖 250ms，保存入口通过 flushMarkdown 同步取最新结果。
+      onDirtyChange?.()
+      if (markdownSyncTimerRef.current) clearTimeout(markdownSyncTimerRef.current)
+      markdownSyncTimerRef.current = setTimeout(() => {
+        markdownSyncTimerRef.current = null
+        onMarkdownChange?.(normalizeSerializedMarkdown(nextEditor.getMarkdown()))
+        setEditorStats(getEditorStats(nextEditor))
+      }, 250)
     },
   })
 
@@ -509,6 +632,32 @@ export function SimpleEditor({
     // Tiptap editorProps 不随 React props 自动重建，用 ref 持有最新打字机状态。
     typewriterModeRef.current = typewriterMode
   }, [typewriterMode])
+
+  useEffect(() => {
+    // 粘贴/拖拽图片的异步回调需要访问最新编辑器实例。
+    editorRef.current = editor
+  }, [editor])
+
+  // 保存前同步取最新 Markdown：清除未触发的防抖并立即序列化回传给父页面。
+  useImperativeHandle(ref, () => ({
+    flushMarkdown: () => {
+      if (markdownSyncTimerRef.current) {
+        clearTimeout(markdownSyncTimerRef.current)
+        markdownSyncTimerRef.current = null
+      }
+      const currentEditor = editorRef.current
+      if (!currentEditor) return ""
+      const markdown = normalizeSerializedMarkdown(currentEditor.getMarkdown())
+      onMarkdownChange?.(markdown)
+      setEditorStats(getEditorStats(currentEditor))
+      return markdown
+    },
+  }), [onMarkdownChange])
+
+  useEffect(() => () => {
+    // 卸载时清理未触发的防抖序列化，避免定时器回调访问已销毁的编辑器。
+    if (markdownSyncTimerRef.current) clearTimeout(markdownSyncTimerRef.current)
+  }, [])
 
   // 当外部切换笔记时，同步更新编辑器内容。
   useEffect(() => {
@@ -619,4 +768,4 @@ export function SimpleEditor({
       </EditorContext.Provider>
     </div>
   )
-}
+})

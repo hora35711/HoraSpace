@@ -52,6 +52,8 @@ export function AppSidebar() {
   const [currentSpace, setCurrentSpace] = useState<SpaceRecord | null>(null)
   const [spaceDialogOpen, setSpaceDialogOpen] = useState(false)
   const [bootstrapRequired, setBootstrapRequired] = useState(false)
+  // 保留切换失败的反馈，直到再次操作空间。
+  const [spaceError, setSpaceError] = useState("")
   const [switchingSpaceId, setSwitchingSpaceId] = useState<string | null>(null)
   const [mailUnreadCount, setMailUnreadCount] = useState(0)
 
@@ -67,8 +69,8 @@ export function AppSidebar() {
       const [spaceState, spaceRows] = await Promise.all([getSpaceBootstrapState(), listSpaces()])
       setCurrentSpace(spaceState.currentSpace)
       setSpaces(spaceRows)
-      setBootstrapRequired(spaceState.bootstrapRequired || !spaceState.currentSpace)
-      setSpaceDialogOpen(spaceState.bootstrapRequired || !spaceState.currentSpace)
+      setBootstrapRequired(spaceState.bootstrapRequired)
+      setSpaceDialogOpen(spaceState.bootstrapRequired)
     }
 
     // 汇总邮件未读数：顶部邮件 Tab 用一个总数角标提示。
@@ -114,6 +116,7 @@ export function AppSidebar() {
   async function handleSwitchSpace(spaceId: string) {
     // 点击当前空间不触发重载，也不会误清理正在使用的笔记标签。
     if (switchingSpaceId === spaceId || currentSpace?.id === spaceId) return
+    setSpaceError("")
     setSwitchingSpaceId(spaceId)
     // 切换前保存当前笔记，随后清掉标签缓存，避免新空间恢复旧空间的文件。
     const noteBridge = window as Window & {
@@ -146,7 +149,7 @@ export function AppSidebar() {
       if (pathname.startsWith("/notes/")) {
         window.history.replaceState(null, "", previousUrl)
       }
-      console.error("切换空间失败", error)
+      setSpaceError(error instanceof Error ? error.message : "空间切换失败，请检查目录权限后重试。")
     } finally {
       setSwitchingSpaceId(null)
     }
@@ -177,6 +180,7 @@ export function AppSidebar() {
 
   return (
     <Sidebar collapsible="icon">
+      {spaceError ? <p role="alert" className="break-words px-2 py-1 text-sm text-destructive">{spaceError}</p> : null}
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
@@ -268,6 +272,7 @@ export function AppSidebar() {
 
       <SpaceDialog
         open={spaceDialogOpen}
+        required={bootstrapRequired}
         mode="create"
         title={t("createSpaceTitle")}
         description={t("createSpaceDescription")}
