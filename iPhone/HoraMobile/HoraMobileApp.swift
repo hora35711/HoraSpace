@@ -89,10 +89,11 @@ struct WorkspaceView: View {
                 // Duo 展开时使用可拖动分栏，收起后复用同一个模块和笔记选择。
                 let maximum = min(340, proxy.size.width - 380)
                 let limit = max(168, maximum)
+                let restingWidth = min(limit, max(168, sidebarWidth))
                 HStack(spacing: 0) {
                     sidebar(wide: true)
-                        .frame(width: min(limit, max(168, sidebarWidth + sidebarDrag)))
-                    resizeHandle(limit: limit)
+                        .frame(width: min(limit, max(168, restingWidth + sidebarDrag)))
+                    resizeHandle(width: restingWidth, limit: limit)
                     NavigationStack { detail(wide: true) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -100,7 +101,7 @@ struct WorkspaceView: View {
                 NavigationSplitView {
                     sidebar(wide: false)
                         .navigationTitle("HoraSpace")
-                        .toolbar { ToolbarItem(placement: .navigationBarTrailing) { compactControls } }
+                        .toolbar { workspaceDock }
                 } detail: {
                     detail(wide: false)
                 }
@@ -119,7 +120,7 @@ struct WorkspaceView: View {
         } message: { Text(store.failure ?? "") }
     }
 
-    // 空间菜单留在左上。工作区、邮件和设置统一放在右侧工具栏。
+    // 空间菜单留在左上。区域切换统一放在安全区底部右侧。
     private func sidebar(wide: Bool) -> some View {
         List(selection: $module) {
             Section {
@@ -151,17 +152,28 @@ struct WorkspaceView: View {
             if !mailbox {
                 Section {
                     if wide {
-                        let grouped = Dictionary(grouping: store.notesByFilename(), by: \.parentID)
-                        if grouped[nil, default: []].isEmpty {
-                            Button("打开笔记") { select(.notes) }.font(.footnote).buttonStyle(.plain)
+                        // 边栏只列出当前层，点击文件夹进入下一层。
+                        let folder = selectedFolderID.flatMap(store.entry)
+                        let entries = store.notesByFilename().filter { $0.parentID == folder?.id }
+                        if let folder {
+                            Text(folder.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
-                        ForEach(grouped[nil, default: []]) { entry in
-                            SidebarNoteRow(entry: entry, children: grouped, selected: selectedNoteID) { opened in
-                                let isFolder = opened.kind == .folder
-                                selectedFolderID = isFolder ? opened.id : opened.parentID
-                                selectedNoteID = isFolder ? nil : opened.id
+                        if entries.isEmpty {
+                            Button(folder == nil ? "打开笔记" : "空文件夹") { select(.notes) }
+                                .font(.footnote).buttonStyle(.plain)
+                        }
+                        ForEach(entries) { entry in
+                            Button {
+                                let isFolder = entry.kind == .folder
+                                selectedFolderID = isFolder ? entry.id : entry.parentID
+                                selectedNoteID = isFolder ? nil : entry.id
                                 select(.notes)
+                            } label: {
+                                Label(entry.title, systemImage: entry.kind.icon).font(.footnote).lineLimit(1)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selectedNoteID == entry.id ? .isSelected : [])
+                            .listRowBackground(selectedNoteID == entry.id ? Color.accentColor.opacity(0.13) : Color.clear)
                         }
                     } else {
                         NavigationLink(value: Module.notes) { Label("所有笔记", systemImage: Module.notes.icon) }
@@ -174,43 +186,31 @@ struct WorkspaceView: View {
         .listStyle(.sidebar)
     }
 
-    private func detail(wide: Bool) -> some View {
-        Group {
-            switch module {
-            case .dashboard:
-                DashboardView { project in
-                    requestedProjectID = project
-                    module = .projects
-                }
-            case .settings: SettingsView()
-            case .some(let current):
-                EntryList(module: current, draft: $draft, selectedNoteID: $selectedNoteID, folderID: $selectedFolderID,
-                          usesSidebarNotes: wide && current == .notes, initialProjectID: requestedProjectID)
-                    .id("\(store.archive.activeID)-\(current.rawValue)")
-            case .none:
-                Text("从侧栏选择一个功能").foregroundStyle(.secondary)
+    @ViewBuilder private func detail(wide: Bool) -> some View {
+        switch module {
+        case .dashboard:
+            DashboardView { project in
+                requestedProjectID = project
+                module = .projects
             }
-        }
-        .toolbar {
-            if wide {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button("工作区") { select(.dashboard) }.disabled(module == .dashboard)
-                    Button("邮件") { select(.mail) }.disabled(module == .mail)
-                    Button { select(.settings) } label: { Image(systemName: "gearshape") }
-                        .accessibilityLabel("设置").disabled(module == .settings)
-                }
-            } else {
-                ToolbarItem(placement: .navigationBarTrailing) { compactControls }
-            }
+            .toolbar { workspaceDock }
+        case .settings:
+            SettingsView()
+                .toolbar { workspaceDock }
+        case .some(let current):
+            EntryList(module: current, draft: $draft, selectedNoteID: $selectedNoteID,
+                      wideLayout: wide, initialProjectID: requestedProjectID, folderID: $selectedFolderID,
+                      dock: workspaceDock)
+                .id("\(store.archive.activeID)-\(current.rawValue)")
+        case .none:
+            Text("从侧栏选择一个功能").foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .toolbar { workspaceDock }
         }
     }
 
-    private var compactControls: some View {
-        Menu {
-            Button("工作区", systemImage: "square.grid.2x2") { select(.dashboard) }
-            Button("邮件", systemImage: "envelope") { select(.mail) }
-            Button("设置", systemImage: "gearshape") { select(.settings) }
-        } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("切换区域与设置") }
+    private var workspaceDock: WorkspaceDock {
+        WorkspaceDock(active: module == .settings ? .settings : mailbox ? .mail : .dashboard, select: select)
     }
 
     private func select(_ item: Module) {
@@ -219,7 +219,7 @@ struct WorkspaceView: View {
         module = item
     }
 
-    private func resizeHandle(limit: CGFloat) -> some View {
+    private func resizeHandle(width: CGFloat, limit: CGFloat) -> some View {
         Rectangle()
             .fill(.clear)
             .overlay(alignment: .center) { Divider() }
@@ -228,43 +228,34 @@ struct WorkspaceView: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                 .updating($sidebarDrag) { value, state, _ in state = value.translation.width }
-                .onEnded { value in sidebarWidth = min(limit, max(168, sidebarWidth + value.translation.width)) })
+                .onEnded { value in sidebarWidth = min(limit, max(168, width + value.translation.width)) })
             .accessibilityLabel("侧栏宽度")
-            .accessibilityValue("\(Int(min(limit, max(168, sidebarWidth)))) 点")
+            .accessibilityValue("\(Int(width)) 点")
             .accessibilityAdjustableAction { direction in
-                if direction == .increment { sidebarWidth = min(limit, sidebarWidth + 20) }
-                if direction == .decrement { sidebarWidth = max(168, sidebarWidth - 20) }
+                if direction == .increment { sidebarWidth = min(limit, width + 20) }
+                if direction == .decrement { sidebarWidth = max(168, width - 20) }
             }
     }
 }
 
-// 左侧展开文件夹后直接打开笔记，目录和文件都沿用同一文件名顺序。
-private struct SidebarNoteRow: View {
-    let entry: Entry
-    let children: [UUID?: [Entry]]
-    let selected: UUID?
-    let open: (Entry) -> Void
+// 业务入口注册为系统工具栏项。Duo 由系统放入共享竖栏及管理溢出，普通 iPhone 使用横向底栏。
+private struct WorkspaceDock: ToolbarContent {
+    let active: Module
+    let select: (Module) -> Void
 
-    var body: some View {
-        if entry.kind == .folder {
-            DisclosureGroup {
-                ForEach(children[entry.id, default: []]) { child in
-                    SidebarNoteRow(entry: child, children: children, selected: selected, open: open)
-                }
-            } label: { title }
-            .contextMenu { Button("浏览文件夹") { open(entry) } }
-        } else {
-            Button { open(entry) } label: { title }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected == entry.id ? .isSelected : [])
-                .listRowBackground(selected == entry.id ? Color.accentColor.opacity(0.13) : Color.clear)
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            ToolbarSpacer(.flexible, placement: .bottomBar)
         }
+        ToolbarItem(placement: .bottomBar) { destination(.dashboard, title: "工作区", icon: "square.grid.2x2") }
+        ToolbarItem(placement: .bottomBar) { destination(.mail, title: "邮件", icon: "envelope") }
+        ToolbarItem(placement: .bottomBar) { destination(.settings, title: "设置", icon: "gearshape") }
     }
 
-    private var title: some View {
-        Label(entry.title, systemImage: entry.kind.icon)
-            .font(.footnote)
-            .lineLimit(1)
+    private func destination(_ module: Module, title: String, icon: String) -> some View {
+        Button(title, systemImage: icon) { select(module) }
+            .tint(active == module ? .accentColor : nil)
+            .accessibilityAddTraits(active == module ? .isSelected : [])
     }
 }
 
@@ -287,10 +278,18 @@ private struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 ViewThatFits(in: .horizontal) {
-                    HStack { scopePicker; periodPicker; projectsButton }
-                    VStack(alignment: .leading) {
-                        scopePicker
-                        HStack { periodPicker; Spacer(minLength: 4); projectsButton }
+                    // 让横向试排按单行宽度判断，避免窄屏把周期文字拆成两行。
+                    HStack {
+                        scopePicker.fixedSize(horizontal: true, vertical: false)
+                        periodPicker.fixedSize(horizontal: true, vertical: false)
+                        projectsButton.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        scopePicker.lineLimit(1)
+                        HStack {
+                            periodPicker.fixedSize(horizontal: true, vertical: false)
+                            projectsButton.fixedSize()
+                        }
                     }
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 12)], spacing: 12) {
@@ -487,12 +486,16 @@ private struct EntryList: View {
     let module: Module
     @Binding var draft: Entry?
     @Binding var selectedNoteID: UUID?
-    let usesSidebarNotes: Bool
+    let wideLayout: Bool
     let initialProjectID: UUID?
     @State private var query = ""
+    @State private var showsSearch = false
+    @FocusState private var searchFocused: Bool
     @State private var status = "全部"
     @State private var priority = "全部"
     @Binding var folderID: UUID?
+    let dock: WorkspaceDock
+    private var usesSidebarNotes: Bool { wideLayout && module == .notes }
     @State private var projectID: UUID?
     @State private var importMarkdown = false
     @State private var batchProject: Entry?
@@ -544,7 +547,9 @@ private struct EntryList: View {
         GeometryReader { proxy in
             // Duo 宽内容区内同时展示清单与详情，收窄后继续显示已选记录。
             let twoPanes = widthClass == .regular && proxy.size.width >= 470
-            if usesSidebarNotes {
+            if showsSearch {
+                master
+            } else if usesSidebarNotes {
                 if query.isEmpty, let selected { detail(selected) }
                 else { master }
             } else if twoPanes {
@@ -579,13 +584,18 @@ private struct EntryList: View {
         .onChange(of: selectedNoteID) { id in
             if module == .notes, let id { folderID = store.entry(id)?.parentID }
         }
-        .searchable(text: $query, prompt: "搜索\(module.rawValue)")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if showsSearch { searchField }
+        }
         .navigationTitle(selected?.title ?? projectID.flatMap(store.entry)?.title ?? folderID.flatMap(store.entry)?.title ?? module.rawValue)
         .toolbar {
-            if selected != nil {
+            if wideLayout && canReturn {
+                ToolbarItem(placement: prominentPlacement) { returnControl }
+            } else if !wideLayout, selected != nil {
                 ToolbarItem(placement: .cancellationAction) { Button("返回列表") { selectedID = nil } }
             }
-            ToolbarItem(placement: .primaryAction) {
+            dock
+            ToolbarItem(placement: prominentPlacement) {
                 Menu {
                     if module == .notes {
                         Button("导入 Markdown", systemImage: "square.and.arrow.down") { importMarkdown = true }
@@ -596,6 +606,16 @@ private struct EntryList: View {
                         Button { draft = newEntry(kind) } label: { Label(kind.title, systemImage: kind.icon) }
                     }
                 } label: { Label("新建", systemImage: "plus") }
+            }
+            // 工具栏只注册图标按钮，输入框仅在用户打开搜索时出现。
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    if showsSearch { closeSearch() }
+                    else { showsSearch = true }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .accessibilityLabel(showsSearch ? "关闭搜索" : "搜索")
             }
         }
         // 批量窗口沿用桌面端的一行一个需求格式。
@@ -633,11 +653,56 @@ private struct EntryList: View {
         }
     }
 
+    private var searchField: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("搜索\(module.rawValue)", text: $query)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .onSubmit { searchFocused = false }
+            Button("取消", action: closeSearch)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial)
+        .overlay(alignment: .bottom) { Divider() }
+        .onAppear { searchFocused = true }
+    }
+
+    private func closeSearch() {
+        searchFocused = false
+        showsSearch = false
+        query = ""
+    }
+
+    // Duo 将新增和上一级保留在系统栏的主要操作区域。
+    private var prominentPlacement: ToolbarItemPlacement {
+        if #available(iOS 27.0, *) { return .topBarPinnedTrailing }
+        return .primaryAction
+    }
+
+    private var canReturn: Bool {
+        selected != nil || (module == .notes && folderID.flatMap(store.entry) != nil) ||
+            (module == .projects && projectID != nil)
+    }
+
+    // 打开笔记先回到所在文件夹，再返回上一级。
+    @ViewBuilder private var returnControl: some View {
+        if selected != nil {
+            Button("返回列表", systemImage: "chevron.left") { selectedID = nil }
+        } else if module == .notes, let folder = folderID.flatMap(store.entry) {
+            Button("上一级", systemImage: "chevron.up") { folderID = folder.parentID; query = "" }
+        } else if module == .projects, projectID != nil {
+            Button("所有项目", systemImage: "chevron.left") { projectID = nil; query = "" }
+        }
+    }
+
     private var master: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if module == .projects, let projectID {
-                    Button { self.projectID = nil; query = "" } label: { Label("所有项目", systemImage: "chevron.left") }
+                    if !wideLayout { Button { self.projectID = nil; query = "" } label: { Label("所有项目", systemImage: "chevron.left") } }
                     if let project = store.entry(projectID) {
                         surface(project.title) {
                             LabeledContent("状态", value: project.status)
@@ -654,7 +719,7 @@ private struct EntryList: View {
                         }
                     }
                 }
-                if let folderID, let folder = store.entry(folderID) {
+                if !wideLayout, module == .notes, let folderID, let folder = store.entry(folderID) {
                     Button { self.folderID = folder.parentID } label: { Label("上一级", systemImage: "arrow.up") }
                 }
                 if module == .mail {
@@ -819,7 +884,8 @@ private struct EntryList: View {
     private func row(_ entry: Entry, card: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 4) {
             Button {
-                if entry.kind == .folder { folderID = entry.id; query = "" }
+                if showsSearch { closeSearch() }
+                if entry.kind == .folder { selectedID = nil; folderID = entry.id; query = "" }
                 else if entry.kind == .project && module == .projects { projectID = entry.id; query = "" }
                 else {
                     selectedID = entry.id
