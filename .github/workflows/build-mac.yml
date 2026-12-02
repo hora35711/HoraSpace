@@ -38,7 +38,7 @@ jobs:
           HORA_ELECTRON_ARCH: ${{ matrix.arch }}
 
       - name: Build macOS installer
-        run: npm run dist:mac -- --${{ matrix.arch }}
+        run: npm run dist:mac
         env:
           # 配置 Developer ID 证书后自动签名；配置公证账号后自动公证并 staple。
           CSC_LINK: ${{ secrets.CSC_LINK }}
