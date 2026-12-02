@@ -136,6 +136,19 @@ struct WorkspaceChecks {
         try store.save(coloredEntry)
         let clearedColor = try store.syncRecords(spaceID: active, base: colored)
         precondition(clearedColor.first { $0.id == firstID }?.fields["color"] == "")
+        // 文件名排序独立于保存时间。快速完成保留任务原有计划日期。
+        let names = ["10 总结", "02 跟进", "01 计划"]
+        for name in names { try store.save(Entry(kind: .note, title: name)) }
+        let sortedNames = store.notesByFilename().map(\.title).filter { names.contains($0) }
+        precondition(sortedNames == ["01 计划", "02 跟进", "10 总结"])
+        let future = Date.now.addingTimeInterval(7 * 86_400)
+        let planned = Entry(kind: .task, title: "计划任务", parentID: project.id, status: "待办", start: future)
+        try store.save(planned)
+        try store.setTaskStatus(planned.id, to: "完成")
+        let completed = WorkspaceStore(file: file).entry(planned.id)
+        precondition(completed?.status == "完成" && completed?.completedAt != nil && completed?.start == future)
+        try store.setTaskStatus(planned.id, to: "待办")
+        precondition(store.entry(planned.id)?.completedAt == nil)
         print("本地存储检查通过：重新打开、父子回收恢复、项目与日期校验、空间隔离、备份导入。")
     }
 }

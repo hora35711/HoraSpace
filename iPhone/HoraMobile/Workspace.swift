@@ -137,6 +137,27 @@ final class WorkspaceStore: ObservableObject {
         (active?.entries ?? []).filter { $0.deletedAt == nil && kinds.contains($0.kind) }
     }
 
+    // 文件名按数字自然排序，同名时保持确定顺序，不受最近编辑时间影响。
+    func notesByFilename() -> [Entry] {
+        entries([.folder, .note, .drawing]).sorted { lhs, rhs in
+            let order = lhs.title.localizedStandardCompare(rhs.title)
+            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+        }
+    }
+
+    // 从最新本地记录更新状态，避免列表旧快照覆盖同步后的内容。
+    func setTaskStatus(_ id: UUID, to status: String) throws {
+        guard EntryKind.task.statuses.contains(status) else { return }
+        try edit { space in
+            guard let index = space.entries.firstIndex(where: { $0.id == id && $0.kind == .task && $0.deletedAt == nil }),
+                  space.entries[index].status != status else { return }
+            // 实际完成可以早于计划开始。状态快捷操作独立于计划日期表单。
+            space.entries[index].status = status
+            space.entries[index].completedAt = status == "完成" ? .now : nil
+            space.entries[index].updatedAt = .now
+        }
+    }
+
     func entry(_ id: UUID) -> Entry? { active?.entries.first { $0.id == id && $0.deletedAt == nil } }
 
     // 提交前完成文件写入，确保失败时界面与磁盘状态一致。

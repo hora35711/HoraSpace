@@ -74,70 +74,197 @@ private enum Module: String, CaseIterable, Identifiable {
 
 struct WorkspaceView: View {
     @EnvironmentObject private var store: WorkspaceStore
+    @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 225.0
+    @GestureState private var sidebarDrag = CGFloat.zero
     @State private var module: Module? = .dashboard
     @State private var mailbox = false
     @State private var draft: Entry?
-
-    // 明确模块类型，保持工作区与邮件导航的顺序稳定。
-    private var visibleModules: [Module] {
-        mailbox ? [.mail, .settings] : [.dashboard, .projects, .tasks, .notes, .settings]
-    }
+    @State private var selectedNoteID: UUID?
+    @State private var selectedFolderID: UUID?
+    @State private var requestedProjectID: UUID?
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $module) {
-                // 桌面同样将工作区和邮件分组，空间选择始终在导航顶部。
-                Section {
-                    Menu {
-                        ForEach(store.archive.workspaces) { space in
-                            Button {
-                                do { try store.selectSpace(space.id) }
-                                catch { store.failure = error.localizedDescription }
-                            } label: {
-                                if space.id == store.archive.activeID { Label(space.name, systemImage: "checkmark") }
-                                else { Text(space.name) }
-                            }
-                        }
-                    } label: { Label(store.active?.name ?? "选择空间", systemImage: "square.stack") }
-                    Picker("工作区域", selection: $mailbox) {
-                        Text("工作区").tag(false)
-                        Text("邮件").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: mailbox) { module = $0 ? .mail : .dashboard }
-                }
-                Section(mailbox ? "邮件" : "导航") {
-                    ForEach(visibleModules) { section in
-                        NavigationLink(value: section) { Label(section.rawValue, systemImage: section.icon) }
-                    }
-                }
-            }
-            .navigationTitle("HoraSpace")
-            .navigationSplitViewColumnWidth(min: 175, ideal: 210, max: 250)
-        } detail: {
-            if let module {
-                switch module {
-                case .dashboard: DashboardView()
-                case .settings: SettingsView()
-                default: EntryList(module: module, draft: $draft)
-                        .id("\(store.archive.activeID)-\(module.rawValue)")
+        GeometryReader { proxy in
+            if proxy.size.width >= 620 {
+                // Duo 展开时使用可拖动分栏，收起后复用同一个模块和笔记选择。
+                let maximum = min(340, proxy.size.width - 380)
+                let limit = max(168, maximum)
+                HStack(spacing: 0) {
+                    sidebar(wide: true)
+                        .frame(width: min(limit, max(168, sidebarWidth + sidebarDrag)))
+                    resizeHandle(limit: limit)
+                    NavigationStack { detail(wide: true) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "square.grid.2x2").font(.largeTitle).foregroundStyle(.secondary)
-                    Text("HoraSpace").font(.title2.weight(.semibold))
-                    Text("从侧栏选择一个功能").foregroundStyle(.secondary)
+                NavigationSplitView {
+                    sidebar(wide: false)
+                        .navigationTitle("HoraSpace")
+                        .toolbar { ToolbarItem(placement: .navigationBarTrailing) { compactControls } }
+                } detail: {
+                    detail(wide: false)
                 }
             }
+        }
+        .onChange(of: store.archive.activeID) { _ in
+            selectedNoteID = nil
+            selectedFolderID = nil
+            requestedProjectID = nil
         }
         .sheet(item: $draft) { EntryEditor(entry: $0) }
         .alert("操作未完成", isPresented: Binding(get: { store.failure != nil }, set: {
             if !$0 { store.failure = nil }
         })) {
             Button("好", role: .cancel) { store.failure = nil }
-        } message: {
-            Text(store.failure ?? "")
+        } message: { Text(store.failure ?? "") }
+    }
+
+    // 空间菜单留在左上。工作区、邮件和设置统一放在右侧工具栏。
+    private func sidebar(wide: Bool) -> some View {
+        List(selection: $module) {
+            Section {
+                Menu {
+                    ForEach(store.archive.workspaces) { space in
+                        Button {
+                            do { try store.selectSpace(space.id) }
+                            catch { store.failure = error.localizedDescription }
+                        } label: {
+                            if space.id == store.archive.activeID { Label(space.name, systemImage: "checkmark") }
+                            else { Text(space.name) }
+                        }
+                    }
+                } label: { Label(store.active?.name ?? "选择空间", systemImage: "square.stack") }
+            }
+            Section {
+                ForEach(mailbox ? [Module.mail] : [.dashboard, .projects, .tasks]) { item in
+                    if wide {
+                        Button { select(item) } label: { Label(item.rawValue, systemImage: item.icon) }
+                            .buttonStyle(.plain)
+                            .listRowBackground(module == item ? Color.accentColor.opacity(0.13) : Color.clear)
+                    } else {
+                        NavigationLink(value: item) { Label(item.rawValue, systemImage: item.icon) }
+                    }
+                }
+            } header: {
+                Text(mailbox ? "邮件" : "导航").foregroundStyle(.secondary)
+            }
+            if !mailbox {
+                Section {
+                    if wide {
+                        let grouped = Dictionary(grouping: store.notesByFilename(), by: \.parentID)
+                        if grouped[nil, default: []].isEmpty {
+                            Button("打开笔记") { select(.notes) }.font(.footnote).buttonStyle(.plain)
+                        }
+                        ForEach(grouped[nil, default: []]) { entry in
+                            SidebarNoteRow(entry: entry, children: grouped, selected: selectedNoteID) { opened in
+                                let isFolder = opened.kind == .folder
+                                selectedFolderID = isFolder ? opened.id : opened.parentID
+                                selectedNoteID = isFolder ? nil : opened.id
+                                select(.notes)
+                            }
+                        }
+                    } else {
+                        NavigationLink(value: Module.notes) { Label("所有笔记", systemImage: Module.notes.icon) }
+                    }
+                } header: {
+                    Text("笔记").foregroundStyle(.secondary)
+                }
+            }
         }
+        .listStyle(.sidebar)
+    }
+
+    private func detail(wide: Bool) -> some View {
+        Group {
+            switch module {
+            case .dashboard:
+                DashboardView { project in
+                    requestedProjectID = project
+                    module = .projects
+                }
+            case .settings: SettingsView()
+            case .some(let current):
+                EntryList(module: current, draft: $draft, selectedNoteID: $selectedNoteID, folderID: $selectedFolderID,
+                          usesSidebarNotes: wide && current == .notes, initialProjectID: requestedProjectID)
+                    .id("\(store.archive.activeID)-\(current.rawValue)")
+            case .none:
+                Text("从侧栏选择一个功能").foregroundStyle(.secondary)
+            }
+        }
+        .toolbar {
+            if wide {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button("工作区") { select(.dashboard) }.disabled(module == .dashboard)
+                    Button("邮件") { select(.mail) }.disabled(module == .mail)
+                    Button { select(.settings) } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("设置").disabled(module == .settings)
+                }
+            } else {
+                ToolbarItem(placement: .navigationBarTrailing) { compactControls }
+            }
+        }
+    }
+
+    private var compactControls: some View {
+        Menu {
+            Button("工作区", systemImage: "square.grid.2x2") { select(.dashboard) }
+            Button("邮件", systemImage: "envelope") { select(.mail) }
+            Button("设置", systemImage: "gearshape") { select(.settings) }
+        } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("切换区域与设置") }
+    }
+
+    private func select(_ item: Module) {
+        if item != .settings { mailbox = item == .mail }
+        if item == .projects { requestedProjectID = nil }
+        module = item
+    }
+
+    private func resizeHandle(limit: CGFloat) -> some View {
+        Rectangle()
+            .fill(.clear)
+            .overlay(alignment: .center) { Divider() }
+            .overlay { Capsule().fill(.secondary.opacity(0.45)).frame(width: 3, height: 26) }
+            .frame(width: 16)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($sidebarDrag) { value, state, _ in state = value.translation.width }
+                .onEnded { value in sidebarWidth = min(limit, max(168, sidebarWidth + value.translation.width)) })
+            .accessibilityLabel("侧栏宽度")
+            .accessibilityValue("\(Int(min(limit, max(168, sidebarWidth)))) 点")
+            .accessibilityAdjustableAction { direction in
+                if direction == .increment { sidebarWidth = min(limit, sidebarWidth + 20) }
+                if direction == .decrement { sidebarWidth = max(168, sidebarWidth - 20) }
+            }
+    }
+}
+
+// 左侧展开文件夹后直接打开笔记，目录和文件都沿用同一文件名顺序。
+private struct SidebarNoteRow: View {
+    let entry: Entry
+    let children: [UUID?: [Entry]]
+    let selected: UUID?
+    let open: (Entry) -> Void
+
+    var body: some View {
+        if entry.kind == .folder {
+            DisclosureGroup {
+                ForEach(children[entry.id, default: []]) { child in
+                    SidebarNoteRow(entry: child, children: children, selected: selected, open: open)
+                }
+            } label: { title }
+            .contextMenu { Button("浏览文件夹") { open(entry) } }
+        } else {
+            Button { open(entry) } label: { title }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected == entry.id ? .isSelected : [])
+                .listRowBackground(selected == entry.id ? Color.accentColor.opacity(0.13) : Color.clear)
+        }
+    }
+
+    private var title: some View {
+        Label(entry.title, systemImage: entry.kind.icon)
+            .font(.footnote)
+            .lineLimit(1)
     }
 }
 
@@ -146,6 +273,7 @@ private struct DashboardView: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var days = 30
     @State private var scope: UUID?
+    let openProjects: (UUID?) -> Void
 
     private var records: [Entry] {
         let all = store.entries([.project, .requirement, .task, .note])
@@ -159,8 +287,11 @@ private struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 ViewThatFits(in: .horizontal) {
-                    HStack { scopePicker; periodPicker }
-                    VStack(alignment: .leading) { scopePicker; periodPicker }
+                    HStack { scopePicker; periodPicker; projectsButton }
+                    VStack(alignment: .leading) {
+                        scopePicker
+                        HStack { periodPicker; Spacer(minLength: 4); projectsButton }
+                    }
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 12)], spacing: 12) {
                     ForEach([EntryKind.project, .requirement, .task, .note], id: \.self) { kind in
@@ -225,6 +356,12 @@ private struct DashboardView: View {
         Picker("周期", selection: $days) {
             ForEach([7, 30, 90], id: \.self) { Text("最近 \($0) 天").tag($0) }
         }
+    }
+
+    // 选了看板范围时可直达该项目，否则进入项目列表。
+    private var projectsButton: some View {
+        Button { openProjects(scope) } label: { Label("去项目", systemImage: "arrow.right") }
+            .buttonStyle(.bordered)
     }
 
     private var completion: some View {
@@ -349,10 +486,13 @@ private struct EntryList: View {
     @AppStorage("dateStyle") private var dateStyle = "yyyy-MM-dd"
     let module: Module
     @Binding var draft: Entry?
+    @Binding var selectedNoteID: UUID?
+    let usesSidebarNotes: Bool
+    let initialProjectID: UUID?
     @State private var query = ""
     @State private var status = "全部"
     @State private var priority = "全部"
-    @State private var folderID: UUID?
+    @Binding var folderID: UUID?
     @State private var projectID: UUID?
     @State private var importMarkdown = false
     @State private var batchProject: Entry?
@@ -361,7 +501,14 @@ private struct EntryList: View {
     @State private var pendingRelatedEdit: Entry?
     @State private var showAccounts = false
     @State private var ganttWeekly = true
-    @State private var selectedID: UUID?
+    @State private var selectedRecordID: UUID?
+    private var selectedID: UUID? {
+        get { module == .notes ? selectedNoteID : selectedRecordID }
+        nonmutating set {
+            if module == .notes { selectedNoteID = newValue }
+            else { selectedRecordID = newValue }
+        }
+    }
     @Environment(\.horizontalSizeClass) private var widthClass
     @AppStorage("projectLayout") private var projectLayout = "列表"
     @AppStorage("projectDetailLayout") private var projectDetailLayout = "列表"
@@ -383,7 +530,8 @@ private struct EntryList: View {
     }
 
     private var rows: [Entry] {
-        store.entries(module.kinds).filter { item in
+        let records = module == .notes ? store.notesByFilename() : store.entries(module.kinds)
+        return records.filter { item in
             if module == .notes && query.isEmpty && item.parentID != folderID { return false }
             if let projectID, module == .tasks && item.parentID != projectID { return false }
             if status != "全部" && item.status != status { return false }
@@ -396,7 +544,10 @@ private struct EntryList: View {
         GeometryReader { proxy in
             // Duo 宽内容区内同时展示清单与详情，收窄后继续显示已选记录。
             let twoPanes = widthClass == .regular && proxy.size.width >= 470
-            if twoPanes {
+            if usesSidebarNotes {
+                if query.isEmpty, let selected { detail(selected) }
+                else { master }
+            } else if twoPanes {
                 HStack(spacing: 0) {
                     // 笔记保留紧凑目录，正文获得剩余宽度。
                     master.frame(width: selected == nil ? proxy.size.width :
@@ -421,6 +572,12 @@ private struct EntryList: View {
                     .navigationTitle(item.title)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { relatedEntry = nil } } }
             }
+        }
+        .onAppear {
+            if module == .projects, projectID == nil { projectID = initialProjectID }
+        }
+        .onChange(of: selectedNoteID) { id in
+            if module == .notes, let id { folderID = store.entry(id)?.parentID }
         }
         .searchable(text: $query, prompt: "搜索\(module.rawValue)")
         .navigationTitle(selected?.title ?? projectID.flatMap(store.entry)?.title ?? folderID.flatMap(store.entry)?.title ?? module.rawValue)
@@ -484,6 +641,7 @@ private struct EntryList: View {
                     if let project = store.entry(projectID) {
                         surface(project.title) {
                             LabeledContent("状态", value: project.status)
+                            LabeledContent("优先级", value: project.priority)
                             if !project.body.isEmpty { Text(project.body).foregroundStyle(.secondary) }
                             let tasks = store.entries([.task]).filter { $0.parentID == project.id }
                             LabeledContent("任务完成", value: "\(tasks.filter { $0.status == "完成" }.count) / \(tasks.count)")
@@ -659,44 +817,79 @@ private struct EntryList: View {
     }
 
     private func row(_ entry: Entry, card: Bool = false) -> some View {
-        Button {
-            if entry.kind == .folder { folderID = entry.id; query = "" }
-            else if entry.kind == .project && module == .projects { projectID = entry.id; query = "" }
-            else { selectedID = entry.id }
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: entry.kind.icon).foregroundStyle(entryTint(entry.color) ?? Color.accentColor)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(entry.title).font(.headline).foregroundStyle(.primary)
-                    let meta = [entry.status, entry.due.map { displayDate($0, dateStyle) } ?? "", entry.recipient]
-                        .filter { !$0.isEmpty }.joined(separator: " · ")
-                    if !meta.isEmpty { Text(meta).font(.caption).foregroundStyle(.secondary) }
-                    if module == .notes {
-                        let path = store.breadcrumb(for: entry)
-                        if !path.isEmpty { Text(path.joined(separator: " / ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-                    } else if !entry.body.isEmpty {
-                        Text(entry.body).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    if [.project, .requirement, .task].contains(entry.kind) {
-                        Text(entry.kind == .task ? "任务 · \(entry.priority)" : entry.kind.title)
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    if card && entry.kind == .project {
-                        let tasks = store.entries([.task]).filter { $0.parentID == entry.id }
-                        let done = tasks.filter { $0.status == "完成" }.count
-                        ProgressView(value: Double(done), total: Double(max(1, tasks.count)))
-                            .accessibilityLabel("任务进度")
-                        Text("任务 \(done) / \(tasks.count)").font(.caption2).foregroundStyle(.secondary)
-                    }
+        HStack(alignment: .top, spacing: 4) {
+            Button {
+                if entry.kind == .folder { folderID = entry.id; query = "" }
+                else if entry.kind == .project && module == .projects { projectID = entry.id; query = "" }
+                else {
+                    selectedID = entry.id
+                    if usesSidebarNotes { query = "" }
                 }
-                Spacer(minLength: 0)
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: entry.kind.icon).foregroundStyle(entryTint(entry.color) ?? Color.accentColor)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(entry.title).font(module == .notes ? .footnote : .headline).foregroundStyle(.primary)
+                        let meta = [entry.kind == .task ? "" : entry.status, entry.due.map { displayDate($0, dateStyle) } ?? "", entry.recipient]
+                            .filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !meta.isEmpty { Text(meta).font(.caption).foregroundStyle(.secondary) }
+                        if module == .notes {
+                            let path = store.breadcrumb(for: entry)
+                            if !path.isEmpty { Text(path.joined(separator: " / ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                        } else if !entry.body.isEmpty {
+                            Text(entry.body).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        if [.project, .requirement, .task].contains(entry.kind) {
+                            Text("优先级 · \(entry.priority)")
+                                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        }
+                        if card && entry.kind == .project {
+                            let tasks = store.entries([.task]).filter { $0.parentID == entry.id }
+                            let done = tasks.filter { $0.status == "完成" }.count
+                            ProgressView(value: Double(done), total: Double(max(1, tasks.count)))
+                                .accessibilityLabel("任务进度")
+                            Text("任务 \(done) / \(tasks.count)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(module == .notes ? 7 : 12)
+                .frame(maxWidth: .infinity, minHeight: card ? 108 : nil, alignment: .topLeading)
+                .background(Color(uiColor: selectedID == entry.id ? .tertiarySystemFill : .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 12))
             }
-            .padding(module == .notes ? 7 : 12)
-            .frame(maxWidth: .infinity, minHeight: card ? 108 : nil, alignment: .topLeading)
-            .background(Color(uiColor: selectedID == entry.id ? .tertiarySystemFill : .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 12))
+            .buttonStyle(.plain)
+            if entry.kind == .task {
+                // 独立完成按钮可一键更新，状态菜单保留切换其他状态的入口。
+                VStack(spacing: 0) {
+                    Button {
+                        perform { try store.setTaskStatus(entry.id, to: entry.status == "完成" ? "待办" : "完成") }
+                    } label: {
+                        Image(systemName: entry.status == "完成" ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(entry.status == "完成" ? "取消完成，\(entry.title)" : "标为已完成，\(entry.title)")
+                    Menu {
+                        ForEach(EntryKind.task.statuses, id: \.self) { next in
+                            Button { perform { try store.setTaskStatus(entry.id, to: next) } } label: {
+                                if entry.status == next { Label(next, systemImage: "checkmark") }
+                                else { Text(next) }
+                            }
+                        }
+                    } label: {
+                        Text(entry.status == "完成" ? "已完成" : entry.status.isEmpty ? "待办" : entry.status)
+                            .font(.caption)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .frame(minHeight: 36)
+                    }
+                    .accessibilityLabel("\(entry.title)的状态")
+                    .accessibilityValue(entry.status.isEmpty ? "待办" : entry.status)
+                }
+            }
         }
-        .buttonStyle(.plain)
         .contextMenu {
             Button("编辑") { draft = entry }
             if [.project, .requirement, .task].contains(entry.kind) {
@@ -705,10 +898,7 @@ private struct EntryList: View {
             }
             if entry.kind == .task && entry.status != "完成" {
                 Button("标为完成") {
-                    var next = entry
-                    next.status = "完成"
-                    next.completedAt = .now
-                    perform { try store.save(next) }
+                    perform { try store.setTaskStatus(entry.id, to: "完成") }
                 }
             }
             Button("移入回收站", role: .destructive) { perform { try store.trash(entry.id) } }
