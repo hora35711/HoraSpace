@@ -1,0 +1,220 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000000000000000000004 /* HoraMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000001 /* HoraMobileApp.swift */; };
+		A10000000000000000000005 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000002 /* Workspace.swift */; };
+		A10000000000000000000019 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* Assets.xcassets */; };
+		A10000000000000000000022 /* Resources/markdown-it.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* Resources/markdown-it.min.js */; };
+		A10000000000000000000024 /* Resources/markdown-it-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* Resources/markdown-it-LICENSE.txt */; };
+		A10000000000000000000026 /* Resources/Math in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* Resources/Math */; };
+		A10000000000000000000028 /* SyncCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027; };
+		A10000000000000000000030 /* protocol.cjs in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000029; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A10000000000000000000001 /* HoraMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoraMobileApp.swift; sourceTree = "<group>"; };
+		A10000000000000000000002 /* Workspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace.swift; sourceTree = "<group>"; };
+		A10000000000000000000003 /* HoraMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HoraMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000018 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A10000000000000000000020 /* Resources/markdown-it.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "Resources/markdown-it.min.js"; sourceTree = "<group>"; };
+		A10000000000000000000023 /* Resources/markdown-it-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Resources/markdown-it-LICENSE.txt"; sourceTree = "<group>"; };
+		A10000000000000000000025 /* Resources/Math */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/Math; sourceTree = "<group>"; };
+		A10000000000000000000027 /* SyncCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCrypto.swift; sourceTree = "<group>"; };
+		A10000000000000000000029 /* protocol.cjs */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "../../sync/protocol.cjs"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		A10000000000000000000006 = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000007 /* HoraMobile */,
+				A10000000000000000000008 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000007 /* HoraMobile */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000001 /* HoraMobileApp.swift */,
+				A10000000000000000000002 /* Workspace.swift */,
+				A10000000000000000000018 /* Assets.xcassets */,
+				A10000000000000000000020 /* Resources/markdown-it.min.js */,
+				A10000000000000000000023 /* Resources/markdown-it-LICENSE.txt */,
+				A10000000000000000000025 /* Resources/Math */,
+				A10000000000000000000027 /* SyncCrypto.swift */,
+				A10000000000000000000029 /* protocol.cjs */,
+			);
+			path = HoraMobile;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000008 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000003 /* HoraMobile.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A10000000000000000000010 /* HoraMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000013 /* Build configuration list for PBXNativeTarget "HoraMobile" */;
+			buildPhases = (
+				A10000000000000000000009 /* Sources */,
+				A10000000000000000000021 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HoraMobile;
+			productName = HoraMobile;
+			productReference = A10000000000000000000003 /* HoraMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A10000000000000000000011 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+			};
+			buildConfigurationList = A10000000000000000000012 /* Build configuration list for PBXProject "HoraMobile" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = A10000000000000000000006;
+			productRefGroup = A10000000000000000000008 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A10000000000000000000010 /* HoraMobile */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A10000000000000000000021 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000019 /* Assets.xcassets in Resources */,
+				A10000000000000000000022 /* Resources/markdown-it.min.js in Resources */,
+				A10000000000000000000024 /* Resources/markdown-it-LICENSE.txt in Resources */,
+				A10000000000000000000026 /* Resources/Math in Resources */,
+				A10000000000000000000030 /* protocol.cjs in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A10000000000000000000009 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000004 /* HoraMobileApp.swift in Sources */,
+				A10000000000000000000005 /* Workspace.swift in Sources */,
+				A10000000000000000000028 /* SyncCrypto.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A10000000000000000000014 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A10000000000000000000015 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A10000000000000000000016 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 7S798WB9LM;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = HoraSpace;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.wfq.horamobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A10000000000000000000017 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 7S798WB9LM;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = HoraSpace;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.wfq.horamobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A10000000000000000000012 /* Build configuration list for PBXProject "HoraMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000014 /* Debug */,
+				A10000000000000000000015 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000013 /* Build configuration list for PBXNativeTarget "HoraMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000016 /* Debug */,
+				A10000000000000000000017 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A10000000000000000000011 /* Project object */;
+}
