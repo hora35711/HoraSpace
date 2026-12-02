@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       # 同时产出 x64 / arm64 两个 dmg，覆盖 Intel 与 Apple Silicon 两种 Mac。
       matrix:
-        arch: [x64, arm64]
+        arch: [arm64]
 
     steps:
       - name: Checkout repository
